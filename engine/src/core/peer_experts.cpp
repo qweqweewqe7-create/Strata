@@ -17,6 +17,9 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <vector>
+#if defined(_MSC_VER) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #if defined(__linux__)
 #include <cctype>
 #include <climits>
@@ -34,14 +37,16 @@ namespace {
 constexpr int64_t H = strata::kernels::cpu::H;
 constexpr int64_t CAP = strata::kernels::kWindowMaxT * 10;   // entries per layer: a window's rows x top-10
 
-struct Meta {                           // one block, uploaded with one copy per layer
-    unsigned long long ptr[CAP];
-    int32_t start[CAP + 1];
-    int32_t dst[CAP];
-    int32_t tok[CAP];
-    int32_t count[4];                   // [0] groups, [1] entries
-    int32_t out_row[CAP];               // multi-GPU: compact row -> entry row in the host `out`
-};
+using Meta = strata::kernels::PeerChainMeta;
+static_assert(Meta::kCap >= CAP, "PeerChainMeta::kCap must hold CAP entries");
+
+inline void peer_cpu_pause() {
+#if defined(_MSC_VER)
+    _mm_pause();
+#elif defined(__x86_64__)
+    __builtin_ia32_pause();
+#endif
+}
 
 /// Switches the calling thread to `dev` and back.  The engine's own thread lives on device 0.
 struct On {
@@ -159,19 +164,28 @@ PeerExperts::~PeerExperts() { close(); }
 
 void PeerExperts::close() {
     if (device_ < 0) return;
+    end_window();
     {
         On on(device_);
         if (stream_) cudaStreamSynchronize(stream_);
         if (refill_) cudaStreamSynchronize(refill_);
+        if (chain_exec_) cudaGraphExecDestroy(chain_exec_);
         cache_.close();
         if (d_x_) cudaFree(d_x_);
         if (d_out_) cudaFree(d_out_);
         if (d_meta_) cudaFree(d_meta_);
         if (d_q8_) cudaFree(d_q8_);
         if (d_scratch_) cudaFree(d_scratch_);
+        if (d_done_cnt_) cudaFree(d_done_cnt_);
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
+        if (h_meta_ring_) cudaFreeHost(h_meta_ring_);
+        if (h_doorbell_) cudaFreeHost(h_doorbell_);
+        if (h_done_) cudaFreeHost(h_done_);
+        if (h_gen_) cudaFreeHost(h_gen_);
+        if (h_abort_) cudaFreeHost(h_abort_);
+        if (h_err_) cudaFreeHost(h_err_);
         if (d_gate_vals_) cudaFree(d_gate_vals_);
         if (h_gate_) cudaFreeHost((void*) h_gate_);
         if (refill_ev_) cudaEventDestroy(refill_ev_);
@@ -184,6 +198,21 @@ void PeerExperts::close() {
     d_sx_ = d_sh_ = nullptr;
     d_gate_vals_ = nullptr;
     h_gate_ = nullptr;
+    h_meta_ring_ = d_h_meta_ring_ = nullptr;
+    h_doorbell_ = d_h_doorbell_ = nullptr;
+    h_done_ = d_h_done_ = nullptr;
+    h_gen_ = d_h_gen_ = nullptr;
+    h_abort_ = d_h_abort_ = nullptr;
+    h_err_ = d_h_err_ = nullptr;
+    d_done_cnt_ = nullptr;
+    chain_exec_ = nullptr;
+    chain_ready_ = false;
+    chain_active_ = false;
+    win_gen_ = 0;
+    chain_next_layer_ = 0;
+    launched_layer_ = -1;
+    last_x_host_ = nullptr; last_x_dev_ = 0;
+    last_out_host_ = nullptr; last_out_dev_ = 0;
     stream_ = refill_ = nullptr;
     refill_ev_ = nullptr;
     device_ = -1;
@@ -309,7 +338,137 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         return false;
     }
     resident_ = (int64_t) pick.size();
+    // P1 pre-enqueued doorbell chain (STRATA_PEER_CHAIN=1 captured graph, =2 direct stream enqueue)
+    if (const int cm = chain_mode_env(); cm != 0 && direct_mode() && !p2p_ && lay.native) {
+        bool any_had_gu = false;
+        for (int64_t l = 0; l < n_layers_; ++l)
+            if (lay.fmt[(size_t) l].had_gu) { any_had_gu = true; break; }
+        if (!any_had_gu) {
+            auto map_host = [&](void** hp, void** dp, size_t bytes, const char* what) -> bool {
+                if (!ck(cudaHostAlloc(hp, bytes, cudaHostAllocPortable | cudaHostAllocMapped), what, err)) return false;
+                std::memset(*hp, 0, bytes);
+                if (!ck(cudaHostGetDevicePointer(dp, *hp, 0), what, err)) return false;
+                return true;
+            };
+            void *p_db = nullptr, *dp_db = nullptr, *p_dn = nullptr, *dp_dn = nullptr;
+            void *p_gn = nullptr, *dp_gn = nullptr, *p_ab = nullptr, *dp_ab = nullptr, *p_er = nullptr, *dp_er = nullptr;
+            const bool cok =
+                map_host(&h_meta_ring_, &d_h_meta_ring_, (size_t) n_layers_ * sizeof(Meta), "chain meta ring") &&
+                map_host(&p_db, &dp_db, (size_t) n_layers_ * sizeof(uint32_t), "chain doorbell") &&
+                map_host(&p_dn, &dp_dn, (size_t) n_layers_ * sizeof(uint32_t), "chain done") &&
+                map_host(&p_gn, &dp_gn, 64, "chain gen") &&
+                map_host(&p_ab, &dp_ab, 64, "chain abort") &&
+                map_host(&p_er, &dp_er, 64, "chain err") &&
+                ck(cudaMalloc((void**) &d_done_cnt_, sizeof(uint32_t)), "chain counter", err) &&
+                ck(cudaMemset(d_done_cnt_, 0, sizeof(uint32_t)), "chain counter zero", err);
+            h_doorbell_ = (uint32_t*) p_db; d_h_doorbell_ = (uint32_t*) dp_db;
+            h_done_ = (uint32_t*) p_dn; d_h_done_ = (uint32_t*) dp_dn;
+            h_gen_ = (uint32_t*) p_gn; d_h_gen_ = (uint32_t*) dp_gn;
+            h_abort_ = (uint32_t*) p_ab; d_h_abort_ = (uint32_t*) dp_ab;
+            h_err_ = (uint32_t*) p_er; d_h_err_ = (uint32_t*) dp_er;
+            if (!cok) { close(); return false; }
+            chain_ready_ = true;
+            std::fprintf(stderr, "strata: peer GPU %d: P1 pre-enqueued doorbell chain enabled (STRATA_PEER_CHAIN=%d, %lld layers)\n",
+                         device_, cm, (long long) n_layers_);
+        }
+    }
     return true;
+}
+
+int PeerExperts::chain_mode_env() {
+    static const int v = [] { const char* e = std::getenv("STRATA_PEER_CHAIN"); return e != nullptr ? std::atoi(e) : 0; }();
+    return v;
+}
+
+bool PeerExperts::begin_window(std::string& err) {
+    if (!chain_ready_) return true;
+    if (chain_active_) end_window();
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    static const int64_t grid_groups = [] {
+        const char* e = std::getenv("STRATA_PEER_CHAIN_GRID");
+        const int g = e != nullptr ? std::atoi(e) : 12;
+        return (int64_t) (g > 0 ? g : 12);
+    }();
+    auto enqueue_all = [&](cudaStream_t s) {
+        Meta* dm = (Meta*) d_meta_;
+        const Meta* hm_ring = (const Meta*) d_h_meta_ring_;
+        const int64_t gg = std::min<int64_t>(grid_groups, CAP);
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            const auto& f = lay.fmt[(size_t) l];
+            auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+            if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
+            strata::kernels::peer_wait_plan(d_h_doorbell_ + l, d_h_gen_, d_h_abort_, d_h_err_, hm_ring + l, dm, s);
+            strata::kernels::peer_quant_q8_1(dm, H, d_q8_, s);
+            // Pass gg as cap_groups for strided expdec/multi kernels so expdec_rows_per_block picks 16 rows/block
+            // (full CU occupancy on 9060 XT) instead of collapsing grid.x to 5 blocks/expert for CAP=160.
+            const int64_t cg = (f.gu_type == 12 || f.gu_type == 13) ? CAP : gg;
+            strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, cg, CAP, d_q8_,
+                                                   d_scratch_, d_out_, s, gg);
+            strata::kernels::peer_scatter_done(d_out_, dm, H, d_done_cnt_, d_h_done_ + l, s);
+        }
+    };
+    On on(device_);
+    if (chain_mode_env() == 1 && chain_exec_ == nullptr) {
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            enqueue_all(stream_);
+            if (cudaStreamEndCapture(stream_, &graph) == cudaSuccess && graph != nullptr) {
+                if (cudaGraphInstantiate(&chain_exec_, graph, 0) != cudaSuccess) {
+                    std::fprintf(stderr, "strata: peer GPU %d: chain graph instantiate failed (%s); using direct enqueue\n",
+                                 device_, cudaGetErrorString(cudaGetLastError()));
+                    chain_exec_ = nullptr;
+                }
+                cudaGraphDestroy(graph);
+            } else {
+                std::fprintf(stderr, "strata: peer GPU %d: chain graph capture failed (%s); using direct enqueue\n",
+                             device_, cudaGetErrorString(cudaGetLastError()));
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    ++win_gen_;
+    *(volatile uint32_t*) h_gen_ = win_gen_;
+    *(volatile uint32_t*) h_abort_ = 0u;
+    *(volatile uint32_t*) h_err_ = 0u;
+    chain_next_layer_ = 0;
+    launched_rows_ = 0;
+    launched_layer_ = -1;
+    launched_direct_ = false;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (chain_exec_ != nullptr) {
+        if (!ck(cudaGraphLaunch(chain_exec_, stream_), "chain graph launch", err)) return false;
+    } else {
+        enqueue_all(stream_);
+    }
+    (void) cudaStreamQuery(stream_);   // WDDM: submit the pre-enqueued chain to the peer GPU immediately
+    chain_active_ = true;
+    return true;
+}
+
+void PeerExperts::end_window() {
+    if (!chain_active_) return;
+    if (chain_next_layer_ < n_layers_) {
+        *(volatile uint32_t*) h_abort_ = 1u;
+        Meta* ring = (Meta*) h_meta_ring_;
+        for (int64_t l = chain_next_layer_; l < n_layers_; ++l) {
+            ring[l].count[0] = 0;
+            ring[l].count[1] = 0;
+            ring[l].count[2] = 0;
+            ring[l].start[0] = 0;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (int64_t l = chain_next_layer_; l < n_layers_; ++l)
+            ((volatile uint32_t*) h_doorbell_)[l] = win_gen_;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    {
+        On on(device_);
+        (void) cudaStreamSynchronize(stream_);
+    }
+    chain_active_ = false;
+    launched_rows_ = 0;
+    launched_layer_ = -1;
 }
 
 bool PeerExperts::direct_mode() {
@@ -330,6 +489,93 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     row_of_.clear();
     const int64_t n = n_tok * k;
     if (n > CAP) { err = "peer experts: window too large"; return false; }
+    if (chain_active_) {
+        if (layer < chain_next_layer_ || layer >= n_layers_) {
+            err = "peer experts: chain layer out of order (" + std::to_string(layer) + " vs " + std::to_string(chain_next_layer_) + ")";
+            return false;
+        }
+        Meta* ring = (Meta*) h_meta_ring_;
+        while (chain_next_layer_ < layer) {
+            Meta& sm = ring[chain_next_layer_];
+            sm.count[0] = 0;
+            sm.count[1] = 0;
+            sm.count[2] = 0;
+            sm.start[0] = 0;
+            std::atomic_thread_fence(std::memory_order_release);
+            ((volatile uint32_t*) h_doorbell_)[chain_next_layer_] = win_gen_;
+            ++chain_next_layer_;
+        }
+        Meta& m = ring[layer];
+        int groups = 0, rows = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            if (kind[i] != 2) continue;
+            bool seen = false;
+            for (int64_t j = 0; j < i; ++j)
+                if (kind[j] == 2 && ids[j] == ids[i]) { seen = true; break; }
+            if (seen) continue;
+            const int32_t slot = res_[(size_t) (layer * n_expert_ + ids[i])];
+            if (slot < 0) { err = "peer experts: an entry was planned for the peer but is not resident"; return false; }
+            m.ptr[groups] = (unsigned long long) cache_.device_slot(slot);
+            m.start[groups] = rows;
+            for (int64_t j = i; j < n; ++j)
+                if (kind[j] == 2 && ids[j] == ids[i]) {
+                    m.dst[rows] = rows;
+                    m.tok[rows] = (int32_t) (j / k);
+                    m.out_row[rows] = (int32_t) j;
+                    ++rows;
+                }
+            ++groups;
+            ++experts_;
+        }
+        if (groups == 0) {
+            m.start[0] = 0;
+            m.count[0] = 0;
+            m.count[1] = 0;
+            m.count[2] = 0;
+            m.x_ptr = 0;
+            m.out_ptr = 0;
+            std::atomic_thread_fence(std::memory_order_release);
+            ((volatile uint32_t*) h_doorbell_)[layer] = win_gen_;
+            chain_next_layer_ = layer + 1;
+            return true;
+        }
+        if (out == nullptr) { err = "peer experts: chain requires mapped host out buffer"; return false; }
+        uint64_t x_dev = 0, out_dev = 0;
+        if (x == last_x_host_ && last_x_dev_ != 0) {
+            x_dev = last_x_dev_;
+        } else {
+            On on(device_);
+            void* dp = nullptr;
+            if (!ck(cudaHostGetDevicePointer(&dp, const_cast<float*>(x), 0), "chain map x", err)) return false;
+            last_x_host_ = x;
+            last_x_dev_ = (uint64_t) (uintptr_t) dp;
+            x_dev = last_x_dev_;
+        }
+        if (out == last_out_host_ && last_out_dev_ != 0) {
+            out_dev = last_out_dev_;
+        } else {
+            On on(device_);
+            void* dp = nullptr;
+            if (!ck(cudaHostGetDevicePointer(&dp, out, 0), "chain map out", err)) return false;
+            last_out_host_ = out;
+            last_out_dev_ = (uint64_t) (uintptr_t) dp;
+            out_dev = last_out_dev_;
+        }
+        m.start[groups] = rows;
+        m.count[0] = groups;
+        m.count[1] = rows;
+        m.count[2] = (int32_t) n_tok;
+        m.x_ptr = x_dev;
+        m.out_ptr = out_dev;
+        entries_ += rows;
+        launched_rows_ = rows;
+        launched_layer_ = layer;
+        launched_direct_ = true;
+        std::atomic_thread_fence(std::memory_order_release);
+        ((volatile uint32_t*) h_doorbell_)[layer] = win_gen_;
+        chain_next_layer_ = layer + 1;
+        return true;
+    }
     Meta& m = *(Meta*) h_meta_;
     int groups = 0, rows = 0;
     // distinct experts in routing order; each one's entries become compact rows
@@ -397,6 +643,35 @@ bool PeerExperts::finish(float* out, std::string& err) {
     if (launched_rows_ == 0) return true;
     ++launches;
     const auto t0 = std::chrono::steady_clock::now();
+    if (chain_active_) {
+        const volatile uint32_t* done = (const volatile uint32_t*) (h_done_ + launched_layer_);
+        const volatile uint32_t* gerr = (const volatile uint32_t*) h_err_;
+        uint32_t spins = 0;
+        while (*done < win_gen_) {
+            peer_cpu_pause();
+            if ((++spins & 1023u) == 0u) {
+                if (*gerr != 0u) {
+                    err = "peer experts: chain timed out on GPU at layer " + std::to_string(launched_layer_);
+                    launched_rows_ = 0;
+                    return false;
+                }
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) {
+                    err = "peer experts: host wait timed out on chain layer " + std::to_string(launched_layer_);
+                    launched_rows_ = 0;
+                    return false;
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        ms_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (*gerr != 0u) {
+            err = "peer experts: chain GPU reported timeout/error at layer " + std::to_string(launched_layer_);
+            launched_rows_ = 0;
+            return false;
+        }
+        launched_rows_ = 0;
+        return true;
+    }
     {
         On on(device_);
         // spin on the stream (a blocking sync would sleep the pool thread and wake it late)

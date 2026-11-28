@@ -4443,7 +4443,15 @@ bool FileExpertSource::pin_cache_complement(
                                  "nothing placed\n");
         }
 #endif
-        if (pin && !paced) {
+        // 11/12 lab: STRATA_COMPLEMENT_REGISTER=1 takes ordinary memory and registers all of it in one cudaHostRegister
+        // (below) instead of cudaHostAlloc: with two cards visible a cudaHostAlloc'd complement is mapped on both, and the
+        // patched runtime's HIP_HOST_REGISTER_DEVICES only limits a registration to the listed card
+        static const bool reg_on = [] { const char* v = std::getenv("STRATA_COMPLEMENT_REGISTER"); return v != nullptr && std::atoi(v) != 0; }();
+        // (=N above 1: at most N GiB registered, the hottest; the rest is locked pageable memory)
+        const uint64_t reg_cap = [&] { const char* v = std::getenv("STRATA_COMPLEMENT_REGISTER"); const double g = v ? std::atof(v) : 0.0;
+                                       return g > 1.0 ? (uint64_t) (g * 1073741824.0) : bytes; }();
+        if (pin && !paced && reg_on) note = "STRATA_COMPLEMENT_REGISTER=1: registered instead of cudaHostAlloc";
+        if (pin && !paced && !reg_on) {
             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
                                                          cudaHostAllocMapped | cudaHostAllocPortable);
             if (allocated == cudaSuccess) {
@@ -4597,9 +4605,9 @@ bool FileExpertSource::pin_cache_complement(
                     // judged on the final state: registered pages no longer move; before the copy fills them
                     if (numa.place) numa.report((const uint8_t*) arena, got, partial_pin, bytes, stop);
 #endif
-                } else if (budget_bytes > 0 && partial_on) {
+                } else if ((budget_bytes > 0 && partial_on) || reg_on) {
                     const uint64_t step = 2ull << 30;
-                    for (uint64_t want = std::min(bytes, pin_cap); want >= step; want = want > step ? want - step : 0) {
+                    for (uint64_t want = std::min(bytes, reg_on ? reg_cap : pin_cap); want >= step; want = want > step ? want - step : 0) {
                         // cut at an expert boundary: a blob that started inside the registered range and ran past it
                         // would be taken as page-locked by a cudaMemcpyAsync and refused ("adaptive refill failed")
                         uint64_t w = want;
@@ -5577,9 +5585,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int tail_rank = tail_skip_rank();
         bool skip_d[kMaxWindowEntries];
         for (int q = 0; q < nd; ++q) skip_d[q] = false;
-        // (not taken from #6023: the tail skip with a peer card - it changes the bits of a --peer-device run that sets
-        // STRATA_ROUTE_TAIL_SKIP, and the owner's default for the skip is off; the peer-resident test below stays, it is right)
-        if (tail_rank > 0 && d.peer == nullptr && d.remote_count == 0) {
+        // 11/12 lab: STRATA_PEER_DECODE_KEEP=1 skips with a decoding peer too (the same misses as one card: the peer's skipped rows
+        // are kind -2, never launched)
+        static const bool peer_keep = [] { const char* v = std::getenv("STRATA_PEER_DECODE_KEEP"); return v != nullptr && std::atoi(v) != 0; }();
+        if (tail_rank > 0 && (d.peer == nullptr || peer_keep) && d.remote_count == 0) {
             int minr[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) minr[q] = 99;
             for (int64_t i = 0; i < n; ++i) {
@@ -5593,7 +5602,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ||
                     (d.peer != nullptr && d.peer->has(d.layers, e))) continue;   // resident
                 skip_d[q] = true;
-                --nmiss;
+                if (!(d.peer != nullptr && d.peer->has(d.layers, e))) --nmiss;   // a peer-held one was never counted
                 ++d.tail_experts;
             }
         }
@@ -5636,7 +5645,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
                 if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    d.src->pinned(d.layers, e))
+                    d.src->pinned(d.layers, e) && !(peer_keep && d.peer != nullptr && d.peer->has(d.layers, e)))
                     mq[nm++] = q;
             }
             std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
@@ -6014,6 +6023,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
     }
+    const auto c3p = std::chrono::steady_clock::now();
     if (d.peer != nullptr) {                 // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {
@@ -6031,6 +6041,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
+    if (d.peer != nullptr) d.ms_peer_wait += ms(c3p, c4);
     for (int64_t i = 0; i < n_tok * k; ++i) {
         const int64_t e = ids[i];
         if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;

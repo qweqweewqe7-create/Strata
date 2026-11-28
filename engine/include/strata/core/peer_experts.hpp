@@ -68,6 +68,13 @@ public:
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
+    /// P1 (STRATA_PEER_CHAIN=1|2): pre-enqueues (or replays a captured graph of) all n_layers on the peer GPU once
+    /// per verify window so per-layer launch() / finish() only touch mapped host memory (zero HIP calls per layer).
+    static int chain_mode_env();
+    bool chain_enabled() const { return valid() && chain_ready_; }
+    bool begin_window(std::string& err);
+    void end_window();
+
     /// Adaptive tier: swap up to `max_swaps` experts routed at least twice that neither the primary (`res0`, slot
     /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
     /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.
@@ -128,6 +135,30 @@ private:
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
+    // P1 pre-enqueued doorbell chain state (STRATA_PEER_CHAIN=1|2)
+    bool chain_ready_ = false;
+    bool chain_active_ = false;
+    uint32_t win_gen_ = 0;
+    int64_t chain_next_layer_ = 0;
+    int64_t launched_layer_ = -1;
+    void* h_meta_ring_ = nullptr;                     ///< mapped host [n_layers] PeerChainMeta
+    void* d_h_meta_ring_ = nullptr;                   ///< device-accessible alias of h_meta_ring_
+    uint32_t* h_doorbell_ = nullptr;                  ///< mapped host [n_layers]
+    uint32_t* d_h_doorbell_ = nullptr;
+    uint32_t* h_done_ = nullptr;                      ///< mapped host [n_layers]
+    uint32_t* d_h_done_ = nullptr;
+    uint32_t* h_gen_ = nullptr;                       ///< mapped host [1]: current window generation
+    uint32_t* d_h_gen_ = nullptr;
+    uint32_t* h_abort_ = nullptr;                     ///< mapped host [1]: abort remaining layers
+    uint32_t* d_h_abort_ = nullptr;
+    uint32_t* h_err_ = nullptr;                       ///< mapped host [1]: GPU timeout/error flag
+    uint32_t* d_h_err_ = nullptr;
+    uint32_t* d_done_cnt_ = nullptr;                  ///< device [1]: atomic block counter for scatter_done
+    cudaGraphExec_t chain_exec_ = nullptr;
+    const float* last_x_host_ = nullptr;
+    uint64_t last_x_dev_ = 0;
+    float* last_out_host_ = nullptr;
+    uint64_t last_out_dev_ = 0;
 };
 
 }  // namespace strata::core

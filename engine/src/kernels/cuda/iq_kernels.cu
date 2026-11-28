@@ -5691,6 +5691,170 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
     check("quantize_q8_1_rows");
 }
 
+namespace {
+__device__ __forceinline__ unsigned long long peer_now_ns() {
+    unsigned long long t;
+#if defined(STRATA_HIP_GFX906)
+    t = wall_clock64() * 40ull;
+#elif defined(__HIPCC__)
+    t = wall_clock64() * 10ull;
+#else
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
+    return t;
+}
+
+__device__ __forceinline__ void peer_spin_pause() {
+#if defined(__HIPCC__)
+    __builtin_amdgcn_s_sleep(2);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __nanosleep(32);
+#endif
+}
+
+__global__ void __launch_bounds__(256) peer_wait_plan_kernel(const volatile uint32_t* h_doorbell,
+                                                             const volatile uint32_t* h_gen,
+                                                             const volatile uint32_t* h_abort,
+                                                             uint32_t* h_err,
+                                                             const PeerChainMeta* h_meta,
+                                                             PeerChainMeta* __restrict__ d_meta) {
+    __shared__ int s_ng;
+    __shared__ int s_nr;
+    const int tid = (int) threadIdx.x;
+    if (tid == 0) {
+        const uint32_t want = *h_gen;
+#if defined(__HIPCC__) && defined(_WIN32)
+        constexpr unsigned long long kTimeoutNs = 1'200'000'000ull;   // below Windows 2.0 s WDDM TdrDelay
+#else
+        constexpr unsigned long long kTimeoutNs = 5'000'000'000ull;
+#endif
+        const unsigned long long t0 = peer_now_ns();
+        uint32_t iter = 0;
+        bool aborted = false;
+        while (*h_doorbell < want && *h_abort == 0u) {
+            peer_spin_pause();
+            if ((++iter & 255u) == 0u && peer_now_ns() - t0 > kTimeoutNs) {
+                *(volatile uint32_t*) h_err = 1u;
+                __threadfence_system();
+                aborted = true;
+                break;
+            }
+        }
+        if (*h_abort != 0u) aborted = true;
+        if (aborted) {
+            s_ng = 0;
+            s_nr = 0;
+            d_meta->count[0] = 0;
+            d_meta->count[1] = 0;
+            d_meta->count[2] = 0;
+            d_meta->count[3] = (int32_t) want;
+            d_meta->start[0] = 0;
+            d_meta->x_ptr = 0;
+            d_meta->out_ptr = 0;
+        } else {
+            __threadfence_system();
+            const volatile int32_t* hc = (const volatile int32_t*) h_meta->count;
+            int ng = hc[0];
+            int nr = hc[1];
+            int nt = hc[2];
+            if (ng < 0) ng = 0;
+            if (ng > PeerChainMeta::kCap) ng = PeerChainMeta::kCap;
+            if (nr < 0) nr = 0;
+            if (nr > PeerChainMeta::kCap) nr = PeerChainMeta::kCap;
+            if (nt < 0) nt = 0;
+            const uint64_t xp = *(const volatile uint64_t*) &h_meta->x_ptr;
+            const uint64_t op = *(const volatile uint64_t*) &h_meta->out_ptr;
+            s_ng = ng;
+            s_nr = nr;
+            d_meta->count[0] = ng;
+            d_meta->count[1] = nr;
+            d_meta->count[2] = nt;
+            d_meta->count[3] = (int32_t) want;
+            d_meta->x_ptr = xp;
+            d_meta->out_ptr = op;
+            if (ng == 0) d_meta->start[0] = 0;
+        }
+    }
+    __syncthreads();
+    const int ng = s_ng;
+    const int nr = s_nr;
+    if (ng > 0) {
+        const volatile unsigned long long* h_ptr = (const volatile unsigned long long*) h_meta->ptr;
+        const volatile int32_t* h_start = (const volatile int32_t*) h_meta->start;
+        const volatile int32_t* h_dst = (const volatile int32_t*) h_meta->dst;
+        const volatile int32_t* h_tok = (const volatile int32_t*) h_meta->tok;
+        const volatile int32_t* h_out = (const volatile int32_t*) h_meta->out_row;
+        for (int i = tid; i < ng; i += 256) d_meta->ptr[i] = h_ptr[i];
+        for (int i = tid; i <= ng; i += 256) d_meta->start[i] = h_start[i];
+        for (int i = tid; i < nr; i += 256) {
+            d_meta->dst[i] = h_dst[i];
+            d_meta->tok[i] = h_tok[i];
+            d_meta->out_row[i] = h_out[i];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) peer_quant_q8_1_kernel(const PeerChainMeta* __restrict__ d_meta,
+                                                              long long n_embd, block_q8_1* __restrict__ y) {
+    if (d_meta->count[0] <= 0) return;
+    const long long n = (long long) d_meta->count[2] * n_embd;
+    if (n <= 0) return;
+    const volatile float* x = (const volatile float*) (uintptr_t) d_meta->x_ptr;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long long) gridDim.x * blockDim.x) {
+        q8_1_store(x[i], y, i);
+    }
+}
+
+__global__ void __launch_bounds__(256) peer_scatter_done_kernel(const float* __restrict__ d_out,
+                                                                const PeerChainMeta* __restrict__ d_meta,
+                                                                long long n_embd, uint32_t* d_done_cnt,
+                                                                uint32_t* h_done) {
+    const int nr = d_meta->count[1];
+    const uint32_t want = (uint32_t) d_meta->count[3];
+    if (nr > 0) {
+        const long long w4 = n_embd >> 2;
+        const float4* src_base = (const float4*) d_out;
+        float4* dst_base = (float4*) (uintptr_t) d_meta->out_ptr;
+        for (int r = (int) blockIdx.x; r < nr; r += (int) gridDim.x) {
+            const float4* src_row = src_base + (size_t) r * (size_t) w4;
+            float4* dst_row = dst_base + (size_t) d_meta->out_row[r] * (size_t) w4;
+            for (long long c = (long long) threadIdx.x; c < w4; c += 256) {
+                dst_row[c] = src_row[c];
+            }
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t prev = atomicAdd(d_done_cnt, 1u);
+        if (prev == gridDim.x - 1u) {
+            *(volatile uint32_t*) d_done_cnt = 0u;
+            __threadfence_system();
+            *(volatile uint32_t*) h_done = want;
+            __threadfence_system();
+        }
+    }
+}
+}  // namespace
+
+void peer_wait_plan(const uint32_t* h_doorbell, const uint32_t* h_gen, const uint32_t* h_abort, uint32_t* h_err,
+                    const PeerChainMeta* h_meta, PeerChainMeta* d_meta, void* stream) {
+    peer_wait_plan_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(h_doorbell, h_gen, h_abort, h_err, h_meta, d_meta);
+    check("peer_wait_plan");
+}
+
+void peer_quant_q8_1(const PeerChainMeta* d_meta, int64_t n_embd, void* d_q8, void* stream) {
+    peer_quant_q8_1_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(d_meta, (long long) n_embd, (block_q8_1*) d_q8);
+    check("peer_quant_q8_1");
+}
+
+void peer_scatter_done(const float* d_out, const PeerChainMeta* d_meta, int64_t n_embd, uint32_t* d_done_cnt,
+                       uint32_t* h_done, void* stream) {
+    peer_scatter_done_kernel<<<32, 256, 0, (cudaStream_t) stream>>>(d_out, d_meta, (long long) n_embd, d_done_cnt, h_done);
+    check("peer_scatter_done");
+}
+
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const size_t rb = iq_row_bytes(t, n_in);
     cudaStream_t s = (cudaStream_t) stream;

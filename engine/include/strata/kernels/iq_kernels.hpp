@@ -194,4 +194,24 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
 
+/// Multi-GPU P1 peer decode chain (STRATA_PEER_CHAIN=1): plan block shared between PeerExperts
+/// (mapped host ring) and the pre-enqueued per-layer device kernels on the peer GPU.
+struct PeerChainMeta {
+    static constexpr int kCap = 160;   // >= kWindowMaxT * 10 (8*10 or 16*10)
+    unsigned long long ptr[kCap];
+    int32_t start[kCap + 1];
+    int32_t dst[kCap];
+    int32_t tok[kCap];
+    int32_t count[4];      // [0]=groups, [1]=entries, [2]=n_tok, [3]=want_gen (written by GPU)
+    int32_t out_row[kCap];
+    uint64_t x_ptr;        // device-accessible mapped pointer to x (n_tok x n_embd floats)
+    uint64_t out_ptr;      // device-accessible mapped pointer to out (entries x n_embd floats)
+};
+
+void peer_wait_plan(const uint32_t* h_doorbell, const uint32_t* h_gen, const uint32_t* h_abort, uint32_t* h_err,
+                    const PeerChainMeta* h_meta, PeerChainMeta* d_meta, void* stream);
+void peer_quant_q8_1(const PeerChainMeta* d_meta, int64_t n_embd, void* d_q8, void* stream);
+void peer_scatter_done(const float* d_out, const PeerChainMeta* d_meta, int64_t n_embd, uint32_t* d_done_cnt,
+                       uint32_t* h_done, void* stream);
+
 }  // namespace strata::kernels

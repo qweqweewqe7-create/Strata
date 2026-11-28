@@ -4631,7 +4631,7 @@ int main(int argc, char** argv) {
             // the cards the run uses: the primary one; with a layer split, helper caches or a peer card, every visible one
             const char* pv = std::getenv("STRATA_PRIMARY_DEVICE");
             const int primary = pv != nullptr && std::atoi(pv) > 0 ? std::atoi(pv) : 0;
-            bool several = !o.layer_split.empty() || o.peer_device >= 1;
+            bool several = !o.layer_split.empty() || o.peer_device >= 0;
             for (int r = 0; r < 3; ++r) several = several || o.expert_cache_remote[(size_t) r] > 0 || o.expert_cache_remote_auto[(size_t) r];
             int n_dev = 0;
             if (cudaGetDeviceCount(&n_dev) != cudaSuccess) n_dev = 0;
@@ -4723,9 +4723,9 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    strata::core::set_peer_portable(o.peer_device >= 1);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    strata::core::set_peer_portable(o.peer_device >= 0);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     // Tesla P100: the prompt peer computes on MMQ only, so with --peer-device the GP100 FP16-path default stands aside (gp100_prompt_default.hpp)
-    strata::prefill::peer_device_requested().store(o.peer_device >= 1);
+    strata::prefill::peer_device_requested().store(o.peer_device >= 0);
     {   // the RAM guard (parking, session save/restore): --memory-limit-mib, else STRATA_MEMORY_LIMIT_MIB, else none
         int64_t mib = o.memory_limit_mib;
         if (mib < 0) {
@@ -8781,14 +8781,14 @@ int main(int argc, char** argv) {
         // Windows HIP under WDDM: enable pin-by-need by default on single-GPU discrete runs with a profile so ~10-15 GiB
         // of WDDM's ~RAM/2 pinned-memory quota is not wasted on experts that already reside in VRAM.
         const bool pn_wddm_hip_default = (pn_env == nullptr || pn_env[0] == '\0') && under_wddm() && spill_discrete_gpu() &&
-                                         !strata::qwen_defaults_026() && !profile.empty() && !multi_gpu && o.peer_device < 1 &&
+                                         !strata::qwen_defaults_026() && !profile.empty() && !multi_gpu && o.peer_device < 0 &&
                                          !std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; });
 #else
         const bool pn_wddm_hip_default = false;
 #endif
         if ((pn_env != nullptr && pn_env[0] != '\0' && pn_env[0] != '0') || pn_wddm_hip_default) {
             const char* off_why = profile.empty() ? "it needs --expert-profile (the ranking)"
-                                : multi_gpu || o.peer_device >= 1 ? "not with a layer split or a peer GPU"
+                                : multi_gpu || o.peer_device >= 0 ? "not with a layer split or a peer GPU"
                                 : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                               [](int n) { return n > 0; }) ? "not with helper caches on other GPUs"
                                 : nullptr;
@@ -9546,7 +9546,7 @@ int main(int argc, char** argv) {
     if (pf_borrow && o.prefill_chunk > 0 &&
         strata::core::kfd_quiet::lend_rule_on(strata::core::kfd_quiet::class_flag().load(std::memory_order_relaxed), std::getenv("STRATA_KFD_QUIET"),
                                               std::getenv("STRATA_KFD_QUIET_LEND"), std::getenv("STRATA_PREFILL_BORROW"))) {
-        const bool one_gpu = !multi_gpu && stages.empty() && o.peer_device < 1 &&
+        const bool one_gpu = !multi_gpu && stages.empty() && o.peer_device < 0 &&
                              std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; });
         uint64_t cache_b = 0;
         if (!sized_slots.empty())
@@ -10218,6 +10218,8 @@ int main(int argc, char** argv) {
     // local: STRATA_PEER_DECODE=0 keeps the peer for prompt chunks only; decode runs as on one card (no per-layer
     // round trip to the peer, no peer swaps, the primary may promote experts the peer holds)
     const bool peer_decode = [] { const char* v = std::getenv("STRATA_PEER_DECODE"); return v == nullptr || std::atoi(v) != 0; }();
+    // 11/12 lab: STRATA_PEER_DECODE_KEEP=1 keeps --adapt-async, the PCIe share (auto) and tail-skip beside a decoding peer
+    const bool peer_keep = [] { const char* v = std::getenv("STRATA_PEER_DECODE_KEEP"); return v != nullptr && std::atoi(v) != 0; }();
     if (o.peer_device >= 0) {
         if (profile.empty() || srcp == nullptr || o.expert_cache <= 0) {
             std::fprintf(stderr, "strata generate: --peer-device needs --expert-profile and the expert cache\n");
@@ -10249,6 +10251,19 @@ int main(int argc, char** argv) {
     };
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
+    // RAII guard for P1 pre-enqueued peer doorbell chain (STRATA_PEER_CHAIN=1|2): launches the peer's 48-layer chain
+    // once before ver.run and drains/aborts it cleanly on every exit path so no spin kernel can outlive the window.
+    struct PeerWindowGuard {
+        strata::core::PeerExperts* p = nullptr;
+        bool ok = true;
+        PeerWindowGuard(strata::core::PeerExperts* peer, std::string& e) {
+            if (peer != nullptr && peer->chain_enabled()) {
+                if (peer->begin_window(e)) p = peer;
+                else ok = false;
+            }
+        }
+        ~PeerWindowGuard() { if (p != nullptr) p->end_window(); }
+    };
     drive.d.peer = peer.valid() && peer_decode ? &peer : nullptr;
     if (peer.valid() && !peer_decode)
         std::fprintf(stderr, "strata generate: STRATA_PEER_DECODE=0: peer GPU %d serves prompt chunks only; decode runs on the primary\n",
@@ -11815,7 +11830,7 @@ int main(int argc, char** argv) {
                         : multi_gpu && srcp == &arena_src ? "not with a layer split in the arena mode"
                         : o.pipeline_windows >= 2 && srcp == &arena_src ? "not with --pipeline-windows 2 in the arena mode"
                         : o.batch > 0 && o.batch_groups > 1 ? "not with --batch-groups (the pipelined slot groups)"
-                        : peer.valid() && peer_decode ? "not with --peer-device"   // local: a prompt-only peer (STRATA_PEER_DECODE=0) leaves decode to the primary
+                        : peer.valid() && peer_decode && !peer_keep ? "not with --peer-device"   // local: a prompt-only peer (STRATA_PEER_DECODE=0) leaves decode to the primary
                         : remote_opt ? "not with --remote-expert-opt"
                         : o.pipeline_windows >= 2 && !pl_async ? "not with --pipeline-windows 2 (STRATA_PIPELINE_ADAPT_ASYNC=0)"
                         : nullptr;
@@ -15012,7 +15027,7 @@ int main(int argc, char** argv) {
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident && live_gpu_slots > 0)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         PcieAuto pcie_auto;
-        if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
+        if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && (o.peer_device < 0 || !peer_decode || peer_keep) && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
             double sum = 0.0;
             for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
@@ -15026,9 +15041,10 @@ int main(int argc, char** argv) {
         auto pcie_auto_step = [&](double& req_pcie_frac) {
             if (!pcie_auto.on) return;
             double tc_us = 0.0, rate = 0.0;
+            const double cpu_ms = drive.d.ms_run - drive.d.ms_peer_wait;
             const double nf = req_pcie_frac == o.pcie_frac
-                                  ? pcie_auto.window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate)
-                                  : (pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses), -1.0);
+                                  ? pcie_auto.window(cpu_ms, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate)
+                                  : (pcie_auto.mark(cpu_ms, drive.d.multi_misses), -1.0);
             if (nf < 0.0) return;
             std::fprintf(stderr, "strata serve: PCIe share: the CPU pool takes %.0f us per missed expert (%.1f GB/s of expert bytes), "
                                  "the link %.1f GB/s -> pcie_frac %.2f (was %.2f; --pcie-frac N fixes it, "
@@ -15650,7 +15666,7 @@ int main(int argc, char** argv) {
                 const float* u = a_usage.data() + l * g.n_expert;
                 const int32_t* r = a_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
+                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(peer_keep && peer.valid() && peer_decode && peer.has(l, e))) cand.emplace_back(u[e], e); }
                     else vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
@@ -16381,7 +16397,10 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                    {
+                        PeerWindowGuard pwg(drive.d.peer, werr);
+                        wok = pwg.ok && ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                    }
                     char wb[48];
                     std::snprintf(wb, sizeof wb, "%s%d:%.0f", wlist.empty() ? "" : " ", t,
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -18623,7 +18642,7 @@ int main(int argc, char** argv) {
                 strata::core::conversation_park_join();   // (STRATA_PARK_ASYNC: the last park's K/V)
                 if (path.empty()) { refuse("missing path"); continue; }
                 if (!stages.empty() || multi_gpu) { refuse("session files do not support --layer-split"); continue; }
-                if (o.peer_device >= 1) { refuse("session files do not support --peer-device"); continue; }
+                if (o.peer_device >= 0) { refuse("session files do not support --peer-device"); continue; }
                 if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
                 const auto* session_draft = use_mtp ? &mtp.kv_state() : nullptr;
@@ -20453,9 +20472,12 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
-                        if (drive.d.failed && drive.d.fail) e = drive.d.fail;
-                        return false;
+                    {
+                        PeerWindowGuard pwg(drive.d.peer, e);
+                        if (!pwg.ok || !ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
+                            if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+                            return false;
+                        }
                     }
                     if (nonfinite_hit(ver, "prompt")) {   // (its commit is not needed: the next request reads from 0)
                         e = "non-finite logits (#879)";
@@ -21808,7 +21830,11 @@ int main(int argc, char** argv) {
             const uint64_t file_bytes0 = src.file_read_bytes();
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
             const int64_t offload0 = drive.d.offload_entries;   // #588
-            pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);   // the prompt's windows are not the decode's
+            const double peer_ml0 = drive.d.peer ? drive.d.peer->ms_launch : 0.0;
+            const double peer_mw0 = drive.d.peer ? drive.d.peer->ms_wait : 0.0;
+            const int64_t peer_ex0 = drive.d.peer ? drive.d.peer->experts() : 0;
+            const int64_t peer_en0 = drive.d.peer ? drive.d.peer->entries() : 0;
+            pcie_auto.mark(drive.d.ms_run - drive.d.ms_peer_wait, drive.d.multi_misses);   // the prompt's windows are not the decode's
             if (cancelled) finish = nf_hit ? "nonfinite" : "cancel";
             // ======== --pipeline-windows 2: the decode windows with the two cards overlapped ========
             // Stage 0 (the first card) runs window K+1 while stage 1 verifies window K, on the guess that K is accepted
@@ -22998,10 +23024,13 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
-                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
-                    exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
-                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
-                    return 1;
+                {
+                    PeerWindowGuard pwg(drive.d.peer, err);
+                    if (!pwg.ok || !ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
+                        exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
+                        std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                        return 1;
+                    }
                 }
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
                 // Diagnostics (as in generate): STRATA_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
@@ -23390,6 +23419,11 @@ int main(int argc, char** argv) {
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
                                  dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
                 }
+                if (drive.d.peer != nullptr)
+                    std::fprintf(stderr, "strata decode peer: ms_launch %.2f, ms_wait %.2f, experts %.2f/layer, entries %.2f/layer (per window)\n",
+                                 (drive.d.peer->ms_launch - peer_ml0) / w, (drive.d.peer->ms_wait - peer_mw0) / w,
+                                 (double) (drive.d.peer->experts() - peer_ex0) / (w * L),
+                                 (double) (drive.d.peer->entries() - peer_en0) / (w * L));
                 if (aov)
                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
                                  (long long) aov_flips, ver.ms_gate);
@@ -25138,7 +25172,12 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
-            if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
+            bool run_ok = false;
+            {
+                PeerWindowGuard pwg(drive.d.peer, err);
+                run_ok = pwg.ok && ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+            }
+            if (!run_ok) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
                 if (T > 2 && !first_window && !gated_proposal && err.find("out of memory") != std::string::npos) {
