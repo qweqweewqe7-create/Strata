@@ -321,7 +321,16 @@ inline int64_t MAXBLOB() { return (int64_t) strata::kernels::cpu::expert_layout(
 constexpr int STAGE = 8;           // host->device expert staging ring (chunks below stream_all_min())
 // The staged walk's ring when its MMQ groups take the staged experts too: two groups, so a slot is refilled only after
 // the group that read it was gathered (the walk stages at most STAGE_GRP - MMQ_GROUP - 1 entries ahead)
-constexpr int STAGE_GRP = 32;
+constexpr int STAGE_GRP_DEFAULT = 32;
+// local (11/06, ported to 0.1.60 on 11/16): STRATA_PREFILL_STAGE_GRP=N (32..480) - the staged walk's grouped ring in slots
+// (default 32, two groups); its look-ahead cap is N - MMQ_GROUP - 1 (see STRATA_PREFILL_STAGE_AHEAD)
+inline int stage_grp() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_PREFILL_STAGE_GRP");
+        return e ? std::clamp(std::atoi(e), STAGE_GRP_DEFAULT, 480) : STAGE_GRP_DEFAULT;   // < ring_cap() 512 (the copied/used arrays)
+    }();
+    return v;
+}
 constexpr int kSplitHelpRing = 48;  // layer split help: the helper stage's ring slots it streams through (at most)
 // The staged walk's batched group entry (fz_staged below): on by default in a CUDA build, opt-in (STRATA_PF_FUSED=1) in a HIP build (owner 2026-11-12, "8 yes for
 // nvidia"; staged_group_rule.hpp).  The card's own fused rule (fused::native_supported) still has to take the layer's formats.
@@ -742,6 +751,37 @@ inline int64_t cpu_share_max() {
         return g_share_limit_arch > 0 ? g_share_limit_arch : strata::prefill::share_rules::default_share_limit();
     return v;
 }
+// lab: STRATA_PREFILL_CPU_MAXT=N (default MAXT, 8; at most 64): the CPU share's candidates are the streamed experts routed
+// by at most N tokens; an expert past MAXT runs as several CPU jobs of at most MAXT rows over the same blob
+inline int cpu_share_maxt() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_PREFILL_CPU_MAXT");
+        return e ? std::clamp(std::atoi(e), 1, 64) : strata::kernels::cpu::MAXT;
+    }();
+    return v;
+}
+// local (11/07): STRATA_PREFILL_CPU_MAXT_BIG=N - a chunk of at least STRATA_PREFILL_CPU_MAXT_BIG_T tokens (default 3072)
+// takes CPU candidates of at most N tokens; smaller chunks keep STRATA_PREFILL_CPU_MAXT (or MAXT).  9070 XT, IQ3_XXS,
+// N = 16: fresh 4.9K / 10K reads -6.7 / -7.1 %, shorter reads and the 19-turn conversation unchanged (report 14.35)
+inline int cpu_share_maxt_big() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_PREFILL_CPU_MAXT_BIG");
+        return e ? std::clamp(std::atoi(e), 1, 64) : 0;
+    }();
+    return v;
+}
+inline int64_t cpu_share_maxt_big_t() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_PREFILL_CPU_MAXT_BIG_T");
+        return e ? std::max<int64_t>(1, std::atoll(e)) : (int64_t) 3072;
+    }();
+    return v;
+}
+inline int cpu_share_maxt_for(int64_t T) {
+    const int b = cpu_share_maxt_big();
+    return b > 0 && T >= cpu_share_maxt_big_t() ? b : cpu_share_maxt();
+}
+inline int cpu_share_maxt_cap() { return std::max(cpu_share_maxt(), cpu_share_maxt_big()); }
 // On a layer split every stage may have the pool (set_cpu_pool), and the stages read different chunks at the same time:
 // one stage at a time takes it for a chunk, the other reads its chunk with the GPU alone.
 std::atomic<bool> g_cpu_pool_busy{false};
@@ -879,7 +919,7 @@ inline int ring_slots(size_t T) {
 }
 // The staging buffers a layout holds: the ring, and at least STAGE_GRP for the staged walk's grouped gather.  Counted
 // and taken through this one place, so the bytes the prompt path borrows cover every buffer it writes.
-inline int stage_slots(size_t T) { return std::max(ring_slots(T), STAGE_GRP); }
+inline int stage_slots(size_t T) { return std::max(ring_slots(T), stage_grp()); }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
 // The BF16-weight projections (hyper-connection, SSM alpha/beta, indexer, router, shared gate, PLE key/value) take
 // BF16 activations here and FP32 ones in decode. STRATA_PREFILL_BF16X2=1 adds each activation's BF16 remainder as a
@@ -1628,6 +1668,9 @@ struct Prefill::Impl {
     bool cpu_pend = false;
     double pend_cpu_ms = 0;
     int64_t pend_n_cpu = 0, pend_n_gpu = 0;
+    // lab (STRATA_PREFILL_CPU_SHARE_COST): the CPU's ms per cost unit (an expert of c rows = ceil(c / MAXT) jobs +
+    // 0.05 c, from the 11/06 regression 0.066 ms a job + 0.0033 ms a row), and the last sharing layer's units
+    double cpu_u_ms = 0, pend_units = 0;
     // ... and whether sharing pays at all (auto): an eligible layer's wall time per non-resident expert, from before
     // its routing sync to its combine (CUDA events, two sets: a layer's start is recorded before the last one's is
     // read); two adjacent layers of the two arms give a ratio (with / without), and the median of the last
@@ -4007,12 +4050,12 @@ namespace {
 // are folded at every MoE layer's host sync, after which all of them have completed.
 enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
                kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut, kPfHcWrite,
-               kPfHcDown, kPfHcUp, kPfHcInj, kPfHcMix, kPfQsaIdxG, kPfQsaPrep,
+               kPfHcDown, kPfHcUp, kPfHcInj, kPfHcMix, kPfQsaIdxG, kPfQsaPrep, kPfWalk,
                kPfCount };
 const char* const kPfNames[kPfCount] = {"embed+steps", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
                                         "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
                                         "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
-                                        "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu", "hc read: up", "hc read: inject", "hc read: mix", "qsa: indexer gemms", "qsa: norm/rope/kv append/q prep"};
+                                        "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu", "hc read: up", "hc read: inject", "hc read: mix", "qsa: indexer gemms", "qsa: norm/rope/kv append/q prep", "expert walk"};
 struct PfTimer {
     bool on = std::getenv("STRATA_PREFILL_TIMING") != nullptr;
     std::vector<cudaEvent_t> ev;
@@ -4050,6 +4093,56 @@ struct PfTimer {
     ~PfTimer() {
         for (cudaEvent_t e : ev) cudaEventDestroy(e);
     }
+};
+// lab debug (STRATA_DBG_PF_WALK=1): the host's own time in the staged expert walk, per request (wall ms; nested:
+// stage_one and compute inside the walk, flush and the MMQ launches inside compute)
+struct WalkHost {
+    bool on = std::getenv("STRATA_DBG_PF_WALK") != nullptr;
+    double walk = 0, stage = 0, compute = 0, mmq = 0, flush = 0;
+    int64_t layers = 0, calls = 0;
+};
+WalkHost g_wh;
+// lab (STRATA_DBG_PF_COUNT=1): per prompt read, the staged walk's host -> device expert copies (calls, bytes)
+struct PfCount {
+    bool on = std::getenv("STRATA_DBG_PF_COUNT") != nullptr;
+    int64_t copies = 0, bytes = 0, staged_layers = 0, max_slots = 0;
+};
+PfCount g_pfc;
+// lab (STRATA_DBG_PF_LAT=1, 11/06): per prompt read, each staged-walk MoE layer's timeline on the GPU clock - the
+// router's end (the event before the host's sync on the routed ids), the copy stream reaching the layer's first copy,
+// its first copy landing and its last one, the compute stream starting and ending the expert walk - and the host's own
+// gap from that sync to the walk.  One line per read; =2 also one line per layer.  Unset: nothing recorded.
+struct PfLat {
+    int on = [] { const char* v = std::getenv("STRATA_DBG_PF_LAT"); return v ? std::max(1, std::atoi(v)) : 0; }();
+    struct L {
+        cudaEvent_t route = nullptr, c0 = nullptr, cf = nullptr, c1 = nullptr, w0 = nullptr, w1 = nullptr;
+        double host_gap = 0;
+        int64_t layer = -1, bytes = 0, copies = 0, experts = 0;
+        bool staged = false;
+    };
+    std::vector<L> v;
+    size_t used = 0;
+    int64_t cur = -1;
+    std::chrono::steady_clock::time_point t_sync;
+    int64_t begin(int64_t layer, cudaStream_t s) {   // at the router's end
+        if (used == v.size()) {
+            L x;
+            for (cudaEvent_t* e : {&x.route, &x.c0, &x.cf, &x.c1, &x.w0, &x.w1}) cudaEventCreate(e);
+            v.push_back(x);
+        }
+        L& x = v[used];
+        x.host_gap = 0; x.layer = layer; x.bytes = x.copies = x.experts = 0; x.staged = false;
+        cudaEventRecord(x.route, s);
+        cur = (int64_t) used++;
+        return cur;
+    }
+};
+PfLat g_lat;
+struct WhScope {
+    double* acc;
+    std::chrono::steady_clock::time_point t0;
+    explicit WhScope(double* a) : acc(g_wh.on ? a : nullptr), t0(acc ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    ~WhScope() { if (acc) *acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
 };
 // multi-GPU: the peer's own timeline (STRATA_PREFILL_TIMING): marks on the peer stream, folded with the primary's
 enum PePhase { kPeIdle, kPeMoeIn, kPeMoeGemm, kPeMoeOut, kPeCount };
@@ -4224,6 +4317,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
+    const PrefillStats pfc0 = stats_;   // lab (STRATA_DBG_PF_COUNT): this read's counters are the difference
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
     // stage, no capture).  Positions [0, kva_frontier) are approximated in the layers at and after the split.
     const KvaConfig& kva = kva_config();
@@ -4314,6 +4408,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::swap(m.pp, m.help_pp);
         }
     } help_scope{m, helped};
+    // local: a short read (a follow-up turn) pays the peer's host-route round trips for few rows; below
+    // STRATA_PEER_PREFILL_MIN tokens this read runs on the primary alone (unset/0: the peer takes every read)
+    static const int64_t peer_min = [] {
+        const char* v = std::getenv("STRATA_PEER_PREFILL_MIN");
+        return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 0;
+    }();
+    std::unique_ptr<PeerPrefill> parked_pp;
+    struct ParkScope {
+        Impl& m;
+        std::unique_ptr<PeerPrefill>& p;
+        ~ParkScope() { if (p) m.pp = std::move(p); }
+    } park_scope{m, parked_pp};
+    if (!helped && hand_in_ == nullptr && m.pp && peer_min > 0 && n < peer_min) parked_pp = std::move(m.pp);
     PfTimer pt;
     PeTimer pe;
     if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
@@ -5731,6 +5838,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     std::future<bool> cpu_fut;
                     bool cpu_x_async = false;
                     int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0, cpu_at = 0;   // cpu_at: the CPU's first row of Dm
+                    double units_cpu = 0;                 // lab: the CPU's cost units (STRATA_PREFILL_CPU_SHARE_COST)
                     bool cpu_arm = true;                  // auto: this layer may share (false: the arm without)
                     int cpu_set = -1;                     // auto: the wall events' set, -1 when not measured
                     bool cpu_cold = false;                // auto: one-time costs in the window (no reading)
@@ -5935,11 +6043,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // work), not the host: the watchdog's report says so (only its text changes)
                         core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                                           l, p0);
+                        if (g_lat.on) g_lat.begin(l, m.cs);   // lab: STRATA_DBG_PF_LAT - the router's end on the GPU clock
                         cudaStreamSynchronize(m.cs);
+                        if (g_lat.on) g_lat.t_sync = Clock::now();
                         core::progress_at("reading the prompt (batched): layer", l, p0);
                         if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
                         if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
-                            const size_t cap = (size_t) std::min<int64_t>(T * K, (int64_t) strata::kernels::cpu::MAXT * m.g->n_expert) * N;
+                            const size_t cap = (size_t) std::min<int64_t>(T * K, (int64_t) cpu_share_maxt_cap() * m.g->n_expert) * N;
                             if (m.cpu_rows_n < cap) {
                                 if (m.cpu_rows) cudaFreeHost(m.cpu_rows);
                                 m.cpu_rows = nullptr;
@@ -6031,7 +6141,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 ++nstream;
                                 // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
                                 // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages)
-                                if (c <= cpu_share_nt() && (m.src->pinned(l, e) || !m.src->transient(l, e)))
+                                if (c <= std::max(cpu_share_nt(), cpu_share_maxt_for(T)) && (m.src->pinned(l, e) || !m.src->transient(l, e)))
                                     cand.emplace_back(c, e);
                             }
                             std::sort(cand.begin(), cand.end());
@@ -6054,7 +6164,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cpu_blob[(size_t) e] = b;
                                 rows_cpu += cand[i].first;
                                 ++n_cpu;
+                                units_cpu += (double) ((cand[i].first + strata::kernels::cpu::MAXT - 1) / strata::kernels::cpu::MAXT) + 0.05 * cand[i].first;
                             }
+                        }
+                        // lab debug: STRATA_DBG_CPU_ROUTE=1 prints each routed expert of this layer as id:tokens:place
+                        // (r resident on this card, c the CPU, s streamed) - the input of the offline peer estimate
+                        if (static const bool dbg_route = std::getenv("STRATA_DBG_CPU_ROUTE") != nullptr; dbg_route) {
+                            std::string s;
+                            s.reserve(4096);
+                            char b[32];
+                            for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                const int32_t c = m.cnt[(size_t) e];
+                                if (c == 0) continue;
+                                const bool res = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+                                const bool cpu = !on_cpu.empty() && on_cpu[(size_t) e];
+                                std::snprintf(b, sizeof b, " %d:%d:%c", e, c, res ? 'r' : cpu ? 'c' : 's');
+                                s += b;
+                            }
+                            std::fprintf(stderr, "cpu route: layer %d T %lld bytes %zu stage %d |%s\n", l, (long long) T,
+                                         (size_t) strata::kernels::cpu::expert_layout().blob_bytes(l), (int) !stream_all, s.c_str());
                         }
                         // multi-GPU: the rows of the experts the peer computes go last, as one block [peer_at, T*K)
                         std::vector<char> on_peer;
@@ -7010,10 +7138,36 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // event releasing them all, as in the streamed walk).
                         const bool group_resident = group_env && !stream_all && lay.native && (((use_mmq || fz_staged) && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
                         const bool gg_now = group_gather || group_resident;
-                        const int stage_n = group_resident ? STAGE_GRP : STAGE;
+                        const int stage_n = group_resident ? stage_grp() : STAGE;
                         // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
                         int stage_next = 0;
                         std::vector<int> stage_of(order.size(), -1);
+                        // local (11/06; 0.1.60 port 11/16): STRATA_PREFILL_STAGED_SPARSE_EV=1 - the staged walk's fused group
+                        // entry (fz_staged) records a copy's `copied` event only where a wait reads it: a batch waits once, on
+                        // the event of its LAST staged entry (the copy stream is in order, so it covers the batch's earlier
+                        // copies), and nothing else reads a staged slot's `copied`.  Under WDDM each record on the copy stream
+                        // is a submission of its own: ~84 us per 1.75 MB copy on an RX 9070 XT (copy_bench.py: 52 GB/s back to
+                        // back, 15 GB/s with a record per copy).  The batches are compute()'s: a batch closes at kMaxBatch
+                        // experts, at MMQ_GROUP staged experts, or at the layer's last expert.  The same copies into the same
+                        // slots: the same bytes.  Unset, or a layer on another entry (int8 groups, MMQ): a record per copy.
+                        static const bool sparse_staged_env = [] {
+                            const char* v = std::getenv("STRATA_PREFILL_STAGED_SPARSE_EV");
+                            return v != nullptr && std::atoi(v) != 0;
+                        }();
+                        std::vector<char> need_ev;
+                        if (sparse_staged_env && group_resident && fz_staged && !stream_all) {
+                            need_ev.assign(order.size(), 0);
+                            size_t b0 = 0;            // the open batch's first expert
+                            int nst = 0;              // its staged experts
+                            long long last_st = -1;   // its last staged expert
+                            for (size_t j = 0; j < order.size(); ++j) {
+                                const bool res = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + order[j]] >= 0;
+                                if (!res) { ++nst; last_st = (long long) j; }
+                                if (j + 1 - b0 < (size_t) fused::kMaxBatch && nst < MMQ_GROUP && j + 1 < order.size()) continue;
+                                if (last_st >= 0) need_ev[(size_t) last_st] = 1;
+                                b0 = j + 1; nst = 0; last_st = -1;
+                            }
+                        }
                         // the unpinned ones are copied to pinned buffers by the stager's threads, in this order
                         std::vector<int> job_of(order.size(), -1);
                         if (!stream_all) {
@@ -7051,7 +7205,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             m.stager->start(std::move(js));
                         }
                         StagerDone stager_done{stream_all ? nullptr : m.stager.get()};
+                        // lab: STRATA_DBG_PF_LAT - this layer's timeline entry (set at the router's sync above)
+                        PfLat::L* lat = (g_lat.on && !stream_all && g_lat.cur >= 0 && g_lat.v[(size_t) g_lat.cur].layer == l)
+                                            ? &g_lat.v[(size_t) g_lat.cur] : nullptr;
+                        g_lat.cur = -1;
                         auto stage_one = [&](size_t j) -> bool {
+                            WhScope wh_s(&g_wh.stage);
                             const int32_t e = order[j];
                             const bool resident = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
                             if (resident) return true;
@@ -7059,6 +7218,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             stage_next = (stage_next + 1) % stage_n;
                             const auto th = Clock::now();
                             const bool pinned = m.src->pinned(l, e);   // pinned: never transient
+                            if (g_pfc.on) { ++g_pfc.copies; g_pfc.bytes += (int64_t) lay.blob_bytes(l); }
                             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
                             if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
                             if (pinned) {
@@ -7073,7 +7233,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
                                 m.stager->issued_one(job_of[j], m.copy);
                             }
-                            cudaEventRecord(m.copied[sl], m.copy);
+                            if (lat) {
+                                if (lat->copies++ == 0) cudaEventRecord(lat->cf, m.copy);
+                                lat->bytes += (int64_t) lay.blob_bytes(l);
+                            }
+                            if (need_ev.empty() || need_ev[j]) cudaEventRecord(m.copied[sl], m.copy);
                             m.stage_live[sl] = true;
                             stage_of[j] = sl;
                             stats_.ms_experts_host += ms_since(th);
@@ -7348,7 +7512,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         dn.ids = m.ids_identity; dn.total_rows = nra; dn.max_rows = maxr; dn.dst = m.Dm + ra * N;
                                         dn.ld_dst = N;
                                         dn.y_scale = mmq::fp4_activations(mmq_dt) ? m.Hscale : nullptr;
-                                        m.mmq_ctx->run(dn, m.cs);
+                                        { WhScope wh_m(&g_wh.mmq); m.mmq_ctx->run(dn, m.cs); }
                                         if (lay.native && lay.fmt[(size_t) l].tail_off)
                                             mmq::down_row_scales(m.row_sd + ra, dn.bounds, nx, m.grp_tail + eo * 4, nra, m.cs);
                                     }
@@ -7403,7 +7567,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 dn.ld_dst = N;
                                 dn.y_scale = mmq::fp4_activations(mmq_dt) ? m.Hscale : nullptr;
                                 if (direct) dn.tab = &td;
-                                m.mmq_ctx->run(dn, m.cs);
+                                { WhScope wh_m(&g_wh.mmq); m.mmq_ctx->run(dn, m.cs); }
                                 if (lay.native && lay.fmt[(size_t) l].tail_off)   // s_down: applied by the combine
                                     mmq::down_row_scales(m.row_sd + r0, dn.bounds, ngx, m.grp_tail, nr, m.cs);
                                 if (direct) {
@@ -7500,8 +7664,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // batch of experts below reads its own experts' tiles out of them (the streamed path's fused::group, from bounds)
                             if (fz_staged && !order.empty()) fused::group_bounds(m.bounds_dev, (int) order.size(), m.GU, m.cs);
                             const bool stream_ahead = stream_ahead_enabled();
-                            const size_t lookahead = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : STAGE - 1;
-                            const size_t max_pending = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP) : (size_t) STAGE;
+                            const size_t lookahead = group_resident ? (size_t) (stage_grp() - MMQ_GROUP - 1) : STAGE - 1;
+                            static const size_t ahead_grp = [] {
+                                const char* v = std::getenv("STRATA_PREFILL_STAGE_AHEAD");
+                                const long n = v ? std::atol(v) : (long) (stage_grp() - MMQ_GROUP);
+                                return (size_t) std::clamp<long>(n, 1, (long) (stage_grp() - MMQ_GROUP - 1));
+                            }();
+                            const size_t max_pending = group_resident ? ahead_grp : (size_t) STAGE;
+                            if (g_pfc.on) { ++g_pfc.staged_layers; g_pfc.max_slots = std::max<int64_t>(g_pfc.max_slots, stage_n); }
+                            if (lat) {
+                                lat->staged = true;
+                                lat->experts = (int64_t) order.size();
+                                lat->host_gap = ms_since(g_lat.t_sync);
+                                cudaEventRecord(lat->c0, m.copy);
+                                cudaEventRecord(lat->w0, m.cs);
+                            }
                             for (size_t j = 0; j < order.size(); ++j) {
                                 // Resident experts occupy no staging slot. Keep max_pending actual transfers ahead,
                                 // rather than positions in the mixed resident/streamed order; when grouped, do not
@@ -7530,6 +7707,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j], -1)) return false;
                                     --pending;   // compute recorded the slot's release event before any reuse
                                 }
+                            }
+                            if (lat) {   // after the last copy / the last expert's work (the last group's flush included)
+                                cudaEventRecord(lat->c1, m.copy);
+                                cudaEventRecord(lat->w1, m.cs);
                             }
                         } else {
                             // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
@@ -7588,12 +7769,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
                         if (cpu_share_env() < 0.0) cudaEventRecord(m.cpu_ev[1], m.cs);   // after the GPU's expert work
+                        const auto tw0 = std::chrono::steady_clock::now();
                         if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }
+                        // lab debug: STRATA_DBG_CPU_ROUTE=1 - how long the host waited here for the CPU's experts
+                        // (it has issued every GPU expert of the layer by now, transfers included)
+                        if (static const bool dbg_wait = std::getenv("STRATA_DBG_CPU_ROUTE") != nullptr; dbg_wait)
+                            std::fprintf(stderr, "cpu wait: layer %d T %lld host wait %.3f ms cpu %.3f ms experts %lld rows %lld jobs %zu\n",
+                                         l, (long long) T,
+                                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count(),
+                                         cpu_ms, (long long) n_cpu, (long long) rows_cpu, m.cpu_jobs.size());
                         if (cpu_share_env() < 0.0 && n_stream > n_cpu) {
                             m.cpu_pend = true;
                             m.pend_cpu_ms = cpu_ms;
                             m.pend_n_cpu = n_cpu;
                             m.pend_n_gpu = n_stream - n_cpu;
+                            m.pend_units = units_cpu;
                         }
                         stats_.cpu_share = cpu_share_env() >= 0.0 ? cpu_share_env() : m.cpu_share_now;
                         const int64_t r0c = cpu_at;
@@ -7965,6 +8155,52 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     }
 #endif
+    if (g_pfc.on) {
+        std::fprintf(stderr, "strata prefill count: %lld tokens, %.0f ms: experts streamed %lld (DMA %lld), resident %lld, "
+                             "CPU %lld; staged walk %lld layers, %lld copies, %.2f GB, ring %d staged slots %lld; "
+                             "cache live slots %lld of %lld\n",
+                     (long long) n, ms_since(t_start), (long long) (stats_.experts_streamed - pfc0.experts_streamed),
+                     (long long) (stats_.experts_dma - pfc0.experts_dma),
+                     (long long) (stats_.experts_resident - pfc0.experts_resident),
+                     (long long) (stats_.experts_cpu - pfc0.experts_cpu), (long long) g_pfc.staged_layers,
+                     (long long) g_pfc.copies, (double) g_pfc.bytes / 1e9, m.ring, (long long) g_pfc.max_slots,
+                     m.cache ? (long long) m.cache->slots() : -1LL, m.cache ? (long long) m.cache->full_slots() : -1LL);
+        g_pfc = PfCount{};
+    }
+    if (g_lat.on && g_lat.used > 0) {   // lab: STRATA_DBG_PF_LAT - the read's staged layers (every stream is done here)
+        cudaStreamSynchronize(m.copy);
+        auto el = [](cudaEvent_t a, cudaEvent_t b) { float x = 0; return cudaEventElapsedTime(&x, a, b) == cudaSuccess ? (double) x : 0.0; };
+        double s_rw = 0, s_rc = 0, s_host = 0, s_cf = 0, s_span = 0, s_walk = 0, s_tail = 0, s_land = 0, gb = 0;
+        int64_t nl = 0, bound = 0, cps = 0, exps = 0;
+        std::vector<double> v_rw, v_tail, v_land;
+        for (size_t i = 0; i < g_lat.used; ++i) {
+            const PfLat::L& x = g_lat.v[i];
+            if (!x.staged) continue;
+            const double rw = el(x.route, x.w0), rc = el(x.route, x.c0), walk = el(x.w0, x.w1);
+            const double cf = x.copies ? el(x.c0, x.cf) : 0, span = x.copies ? el(x.c0, x.c1) : 0;
+            const double land = x.copies ? el(x.w0, x.c1) : 0;    // the walk's start to the last copy landing
+            const double tail = x.copies ? el(x.c1, x.w1) : walk;  // the walk's work after the last copy landed
+            ++nl; s_rw += rw; s_rc += rc; s_host += x.host_gap; s_cf += cf; s_span += span; s_walk += walk; s_tail += tail;
+            s_land += land; gb += (double) x.bytes / 1e9; cps += x.copies; exps += x.experts;
+            if (x.copies && tail < 0.3) ++bound;
+            v_rw.push_back(rw); v_tail.push_back(tail); v_land.push_back(land);
+            if (g_lat.on >= 2)
+                std::fprintf(stderr, "strata prefill lat layer %lld: router->walk %.2f (host %.2f), router->copies %.2f, first copy %.2f, "
+                                     "copies %.2f ms (%lld, %.0f MB), walk %.2f, last copy at walk+%.2f, walk after it %.2f, experts %lld\n",
+                             (long long) x.layer, rw, x.host_gap, rc, cf, span, (long long) x.copies, (double) x.bytes / 1e6, walk,
+                             land, tail, (long long) x.experts);
+        }
+        auto med = [](std::vector<double> v) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+        if (nl > 0)
+            std::fprintf(stderr, "strata prefill lat: %lld tokens, %lld staged layers, %lld experts, %lld copies, %.2f GB: router end -> walk start "
+                                 "%.0f ms (median %.2f; host from the sync %.0f), router end -> copy stream at the layer %.0f, first copy %.0f; "
+                                 "copies %.0f ms (%.1f GB/s while copying); walk %.0f ms; last copy lands at walk + %.0f (median %.2f); "
+                                 "walk after the last copy %.0f ms (median %.2f); layers whose walk ends < 0.3 ms after the last copy %lld of %lld\n",
+                         (long long) n, (long long) nl, (long long) exps, (long long) cps, gb, s_rw, med(v_rw), s_host, s_rc, s_cf, s_span,
+                         s_span > 0 ? gb / (s_span / 1000.0) : 0.0, s_walk, s_land, med(v_land), s_tail, med(v_tail), (long long) bound, (long long) nl);
+        g_lat.used = 0;
+        g_lat.cur = -1;
+    }
     {
         static const bool f16_range = std::getenv("STRATA_F16_RANGE") != nullptr;
         float xm = 0.0f, wy[2] = {0.0f, 0.0f}; unsigned long long xo = 0, wyo[2] = {0, 0};
@@ -7986,6 +8222,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         std::fprintf(stderr, "strata prefill timing: %lld tokens, GPU timeline %.0f ms, wall %.0f ms, host staging %.0f ms:%s\n",
                      (long long) n, total, ms_since(t_start), stats_.ms_experts_host, line.c_str());
+        if (g_wh.on) {
+            std::fprintf(stderr, "strata prefill timing: expert walk host: %lld staged walks, %.0f ms in the walks: stage_one %.0f, "
+                                 "compute %.0f (%lld calls; of it flush %.0f, MMQ launches %.0f)\n",
+                         (long long) g_wh.layers, g_wh.walk, g_wh.stage, g_wh.compute, (long long) g_wh.calls, g_wh.flush, g_wh.mmq);
+            g_wh = WalkHost{};
+        }
         std::fprintf(stderr, "strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) %.0f ms, "
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);
@@ -8795,8 +9037,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }();
         const bool group_lm = lm_group_env && !fz_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
         const bool need_grp = fz_l || group_lm;
-        const int stage_n = need_grp ? STAGE_GRP : STAGE;
-        const size_t ahead = fz_l ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : (size_t) STAGE - 1;
+        const int stage_n = need_grp ? STAGE_GRP_DEFAULT : STAGE;
+        const size_t ahead = fz_l ? (size_t) (STAGE_GRP_DEFAULT - MMQ_GROUP - 1) : (size_t) STAGE - 1;
         int stage_next = 0;
         auto stage_one = [&](size_t u) -> bool {
             const int32_t e = uniq[u];
@@ -8829,8 +9071,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         };
         const size_t mmq_gub = fp16_l ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N), mmq_db = fp16_l ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
         const bool stream_ahead = stream_ahead_enabled();
-        const size_t lookahead = group_lm ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : (fz_l ? ahead : (size_t) STAGE - 1);
-        const size_t max_pending = group_lm ? (size_t) (STAGE_GRP - 4) : (size_t) STAGE;
+        const size_t lookahead = group_lm ? (size_t) (STAGE_GRP_DEFAULT - MMQ_GROUP - 1) : (fz_l ? ahead : (size_t) STAGE - 1);
+        const size_t max_pending = group_lm ? (size_t) (STAGE_GRP_DEFAULT - 4) : (size_t) STAGE;
         size_t staged = 0, pending = 0, u = 0;
         const uint8_t* blob_dev = nullptr;
         size_t gi = 0;

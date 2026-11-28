@@ -4,6 +4,8 @@
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
+#include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/cgroup_cpu.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 
@@ -1366,6 +1368,19 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const NodeSync& ns = nsync_[(size_t) s];
                 R = ns.rows; T = ns.tasks; h = ns.h; row0 = ns.row0; j = ci - ns.base;
             }
+            if (wide_on_ && !sliced) {   // local 11/06 STRATA_CPU_WIDE: task j's share of the runs' cost units
+                const int nr = (int) run_w_.size();
+                const int64_t U = run_cum_[(size_t) nr];
+                const int64_t u0 = U * j / T, u1 = U * (j + 1) / T;
+                int k = (int) (std::upper_bound(run_cum_.begin(), run_cum_.end(), u0) - run_cum_.begin()) - 1;
+                for (; k < nr && run_cum_[(size_t) k] < u1; ++k) {
+                    const int64_t c = run_cum_[(size_t) k], w = run_w_[(size_t) k];
+                    // row r of run k starts at unit c + r * w; the task owns the rows whose start is in [u0, u1)
+                    const int64_t ra = u0 <= c ? 0 : (u0 - c + w - 1) / w;
+                    const int64_t rb = std::min<int64_t>(per, u1 <= c ? 0 : (u1 - c + w - 1) / w);
+                    if (ra < rb) wide_rows(k, (int) ra, (int) rb);
+                }
+            } else {
             const int64_t g0 = R * j / T, g1 = R * (j + 1) / T;
             for (int64_t g = g0; g < g1;) {
                 const int e = (int) (g / h), l0 = (int) (g % h);
@@ -1374,6 +1389,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 native_rows(e, r0, r1);
                 g += l1 - l0;
             }
+            }   // (local 11/06: the per-job ranges)
         } else {
             // plan v0.3 P6: an equal range of the phase's rows across ALL its experts (a range may span two)
             const int per = mode_ == 3 ? FF : H;
@@ -1556,8 +1572,93 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+// ---- local 11/06 STRATA_CPU_WIDE: runs of jobs on one blob, one wide call per run and row range (pool.hpp)
+namespace {
+constexpr int kWideDecode = 6;    // a job's block decode, in tokens' worth of work (kq_cpu_bench: F / r ~ 4-9)
+constexpr int kWideRunJobs = 8;   // at most 64 tokens in one wide call
+}
+
+void ExpertPool::wide_plan(int nb, int h, int mode) {
+    wide_on_ = false;
+    if (!wide_ || numa_n_ > 0 || narithmetic_ != NativeArithmetic::Default) return;
+    const NativeFmt& f = *nfmt_;
+    for (int e = 0; e < nb; ++e)
+        if (mjobs_[e].fmt != nullptr) return;   // 149-cold layouts: per job as before
+    wide_gu_ok_ = mode == 5 && !q2_native_kernels(f.gu_type) && native_gu_wide_ok(f);
+    wide_q2d_ = mode == 6 && q2_native_kernels(f.d_type) && cpu_avx512_ok();
+    wide_d_ok_ = mode == 6 && !q2_native_kernels(f.d_type) && native_down_wide_ok(f);
+    if (!(wide_gu_ok_ || wide_q2d_ || wide_d_ok_)) return;
+    run_start_.clear();
+    for (int e = 0; e < nb; ++e)
+        if (e == 0 || mjobs_[e].blob != mjobs_[e - 1].blob || e - run_start_.back() >= kWideRunJobs) run_start_.push_back(e);
+    const int nr = (int) run_start_.size();
+    if (nr == nb) return;   // no expert has two jobs: exactly the per-job phase
+    run_start_.push_back(nb);
+    run_w_.assign((size_t) nr, 0);
+    run_cum_.assign((size_t) nr + 1, 0);
+    for (int k = 0; k < nr; ++k) {
+        int w = 0;
+        bool shared = false;
+        for (int e = run_start_[(size_t) k]; e < run_start_[(size_t) k + 1]; ++e) {
+            const int nt = mjobs_[e].nt;
+            const bool in_wide = wide_q2d_ || nt >= 2;
+            w += nt + (in_wide ? 0 : kWideDecode);
+            shared |= in_wide;
+        }
+        if (shared) w += kWideDecode;
+        run_w_[(size_t) k] = w;
+        run_cum_[(size_t) k + 1] = run_cum_[(size_t) k] + (int64_t) w * h;
+    }
+    wide_on_ = true;
+}
+
+void ExpertPool::wide_rows(int k, int r0, int r1) {
+    const int a = run_start_[(size_t) k], b = run_start_[(size_t) k + 1];
+    const NativeFmt& f = *nfmt_;
+    const void* in[kWideRunJobs * MAXT];
+    float* out[kWideRunJobs * MAXT];
+    int n = 0;
+    if (mode_ == 5) {
+        for (int e = a; e < b; ++e) {
+            const ExpertJobMulti& J = mjobs_[e];
+            SplitBufMulti& sb = split_multi_[(size_t) e];
+            if (wide_gu_ok_ && J.nt >= 2) {
+                for (int t = 0; t < J.nt; ++t) { in[n] = J.nact[t]; out[n] = sb.ff[t]; ++n; }
+            } else {
+                float* ff[MAXT];
+                for (int t = 0; t < J.nt; ++t) ff[t] = sb.ff[t];
+                native_gu_rows(f, J.blob, J.nact, J.nt, ff, r0, r1);
+            }
+        }
+        if (n > 0) native_gu_rows_wide(f, mjobs_[a].blob, in, n, out, r0, r1);
+        return;
+    }
+    if (wide_q2d_) {
+        const ActQ* a2[kWideRunJobs * MAXT];
+        for (int e = a; e < b; ++e) {
+            const ExpertJobMulti& J = mjobs_[e];
+            for (int t = 0; t < J.nt; ++t) { a2[n] = &split_multi_[(size_t) e].a2[t]; out[n] = J.out[t]; ++n; }
+        }
+        q2_0_gguf_rows_wide(mjobs_[a].blob + f.down_off, f.d_row, (int) (f.n_ff / 64), a2, n, out, r0, r1);
+        return;
+    }
+    for (int e = a; e < b; ++e) {
+        const ExpertJobMulti& J = mjobs_[e];
+        SplitBufMulti& sb = split_multi_[(size_t) e];
+        if (J.nt >= 2) {
+            for (int t = 0; t < J.nt; ++t) { in[n] = sb.hq[t]; out[n] = J.out[t]; ++n; }
+        } else {
+            const void* hq[1] = {sb.hq[0]};
+            native_down_rows(f, J.blob, hq, 1, J.out, r0, r1);
+        }
+    }
+    if (n > 0) native_down_rows_wide(f, mjobs_[a].blob, in, n, out, r0, r1);
+}
+
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
+    static const bool wide_env = [] { const char* v = std::getenv("STRATA_CPU_WIDE"); return v != nullptr && std::atoi(v) != 0; }();
+    wide_ = wide_env;
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
@@ -1584,6 +1685,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         }
         mrows_ = (int64_t) nb * f.n_ff;
         mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
+        if (!static_slices_) wide_plan(nb, (int) f.n_ff, 5);   // local 11/06 STRATA_CPU_WIDE
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_, static_slices_);
         const auto b = std::chrono::steady_clock::now();
@@ -1594,7 +1696,9 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);
+        if (!static_slices_) wide_plan(nb, (int) f.n_embd, 6);
         run_phase(6, mtasks_, static_slices_);
+        wide_on_ = false;
         const auto d = std::chrono::steady_clock::now();
         ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
         ms_multi_q += std::chrono::duration<double, std::milli>(c - b).count();

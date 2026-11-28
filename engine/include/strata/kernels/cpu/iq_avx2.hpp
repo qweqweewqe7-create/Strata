@@ -53,6 +53,9 @@ void q8k_quant_avx2(const float* x, void* y, int64_t n);
 void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                         float* const* out, int r0, int r1);
 /// The same in a given variant (only the kIq256Vnni bit matters here).
+/// local 11/06 (STRATA_CPU_WIDE): any number of tokens, each block decoded once; bitwise iq4nl256_down_rows per token.
+void iq4nl256_down_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
+                             int r0, int r1);
 void iq4nl256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                           float* const* out, int r0, int r1);
 

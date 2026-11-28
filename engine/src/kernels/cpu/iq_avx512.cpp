@@ -318,6 +318,93 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
 }
 
 
+// ---- local 11/06 (STRATA_CPU_WIDE): one row for any number of tokens, each block decoded ONCE for all of them.
+// row_dot<TY, NT> decodes a block per call, so a prompt-chunk expert of 9-32 tokens (split into 8-token jobs) decoded
+// every block once per job.  Here the whole row is decoded first into an L1 buffer (n / 64 sub-blocks of 64 grid bytes,
+// a sign mask and 16 scales), then every group of up to 8 tokens runs row_dot's own loop with the decode replaced by
+// loads of those values: a token takes exactly row_dot's operations in row_dot's order, so its result is bitwise the
+// one row_dot<TY, NT> gives it (for any NT: the tokens' accumulators are independent).
+constexpr int kWideRowSub = 64;   // sub-blocks a row may hold: n <= 4096
+
+struct WideRow {
+    alignas(64) __m512i g[kWideRowSub];
+    alignas(64) __m512i sc[kWideRowSub];
+    __mmask64 m[kWideRowSub];
+    float dx[kWideRowSub / 4];
+};
+
+template <int TY>
+inline void wide_decode(const uint8_t* row, int nblocks, WideRow& w) {
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * Fmt<TY>::bytes;
+        if (prefetch_ahead > 0) {
+            const uint8_t* ahead = blk + (size_t) prefetch_ahead;
+            _mm_prefetch((const char*) ahead, _MM_HINT_T0);
+            _mm_prefetch((const char*) ahead + 64, _MM_HINT_T0);
+        }
+        for (int j = 0; j < 4; ++j) Fmt<TY>::decode(blk, j, w.g[4 * i + j], w.m[4 * i + j], w.sc[4 * i + j]);
+        w.dx[i] = h2f(u16(blk)) * Fmt<TY>::K;
+    }
+}
+
+template <int NT>
+inline void wide_group(const WideRow& w, int nblocks, const block_q8_K* const* y, float* res) {
+    __m512 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm512_setzero_ps();
+    const __m512i zero = _mm512_setzero_si512();
+    for (int i = 0; i < nblocks; ++i) {
+        __m512i acci[NT];
+        for (int t = 0; t < NT; ++t) acci[t] = _mm512_setzero_si512();
+        for (int j = 0; j < 4; ++j) {
+            const __m512i g = w.g[4 * i + j], sc = w.sc[4 * i + j];
+            const __mmask64 m = w.m[4 * i + j];
+            for (int t = 0; t < NT; ++t) {
+                const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
+                const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
+                acci[t] = _mm512_add_epi32(acci[t], _mm512_madd_epi16(_mm512_maddubs_epi16(g, ys), sc));
+            }
+        }
+        const float dx = w.dx[i];
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm512_fmadd_ps(_mm512_set1_ps(dx * y[t][i].d), _mm512_cvtepi32_ps(acci[t]), accf[t]);
+    }
+    for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(accf[t]);
+}
+
+inline void wide_groups(const WideRow& w, int nblocks, const block_q8_K* const* y, int nt, float* res) {
+    int t0 = 0;
+    for (; t0 + 8 <= nt; t0 += 8) wide_group<8>(w, nblocks, y + t0, res + t0);
+    switch (nt - t0) {
+        case 1: wide_group<1>(w, nblocks, y + t0, res + t0); break;
+        case 2: wide_group<2>(w, nblocks, y + t0, res + t0); break;
+        case 3: wide_group<3>(w, nblocks, y + t0, res + t0); break;
+        case 4: wide_group<4>(w, nblocks, y + t0, res + t0); break;
+        case 5: wide_group<5>(w, nblocks, y + t0, res + t0); break;
+        case 6: wide_group<6>(w, nblocks, y + t0, res + t0); break;
+        case 7: wide_group<7>(w, nblocks, y + t0, res + t0); break;
+        default: break;
+    }
+}
+
+constexpr int kWideMax = 64;
+
+template <int TY>
+void gu_rows_wide(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                  float* const* ff, int r0, int r1) {
+    const block_q8_K* y[kWideMax];
+    for (int t = 0; t < nt; ++t) y[t] = (const block_q8_K*) act[t];
+    const int nb = n / QK_K;
+    thread_local WideRow w;
+    float g[kWideMax], u[kWideMax];
+    for (int r = r0; r < r1; ++r) {
+        wide_decode<TY>(blob + (size_t) r * gu_row, nb, w);
+        wide_groups(w, nb, y, nt, g);
+        wide_decode<TY>(blob + up_off + (size_t) r * gu_row, nb, w);
+        wide_groups(w, nb, y, nt, u);
+        for (int t = 0; t < nt; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+    }
+}
+
 // The sign masks of IQ2_XXS / IQ2_XS / IQ3_XXS come from a 7-bit index whose 8th bit is the parity of the other seven (ksigns_iq2xs[i] =
 // i | parity(i) << 7).  The table needs a load and a few shifts and ors a group of eight values; popcount does it for all eight groups
 // of 64 values in one vector: measured on Zen 5, one-token IQ2_XXS rows 33 -> 45-50 GB/s (16 threads, DRAM-sized), cache-resident 16.8 -> 13.4 ns a block.
@@ -624,6 +711,26 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         case 21: gu_rows_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22: gu_rows_nt<22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
+    }
+}
+
+// local 11/06 (STRATA_CPU_WIDE): gu_rows for up to 64 tokens with each block decoded once (bitwise gu_rows_nt per token).
+void iq512_gu_rows_wide(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                        float* const* ff, int r0, int r1) {
+    if ((n / QK_K) * 4 > kWideRowSub) {   // a row longer than the buffer: the per-group kernel
+        for (int t0 = 0; t0 < nt; t0 += 8) iq512_gu_rows(type, blob, gu_row, up_off, n, act + t0, nt - t0 < 8 ? nt - t0 : 8, ff + t0, r0, r1);
+        return;
+    }
+    for (int t0 = 0; t0 < nt; t0 += kWideMax) {
+        const int k = nt - t0 < kWideMax ? nt - t0 : kWideMax;
+        switch (type) {
+            case 16: gu_rows_wide<16>(blob, gu_row, up_off, n, act + t0, k, ff + t0, r0, r1); break;
+            case 17: gu_rows_wide<17>(blob, gu_row, up_off, n, act + t0, k, ff + t0, r0, r1); break;
+            case 18: gu_rows_wide<18>(blob, gu_row, up_off, n, act + t0, k, ff + t0, r0, r1); break;
+            case 21: gu_rows_wide<21>(blob, gu_row, up_off, n, act + t0, k, ff + t0, r0, r1); break;
+            case 22: gu_rows_wide<22>(blob, gu_row, up_off, n, act + t0, k, ff + t0, r0, r1); break;
+            default: break;
+        }
     }
 }
 

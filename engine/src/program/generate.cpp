@@ -3428,7 +3428,7 @@ std::string nibble_refusal(const Options& o) {
                    std::to_string(p.minor) + ": the 4-bit slots are for compute capability 6.0 (GP100) only";
     }
     if (std::string e = nib::env_conflicts(); !e.empty()) return e;
-    if (o.peer_device >= 1) return "--peer-device (its cache holds GGUF blobs)";
+    if (o.peer_device >= 0) return "--peer-device (its cache holds GGUF blobs)";
     for (size_t r = 0; r < o.expert_cache_remote.size(); ++r)
         if (o.expert_cache_remote[r] > 0 || o.expert_cache_remote_auto[r])
             return "remote expert caches (--expert-cache-device1..3 hold GGUF blobs)";
@@ -4771,6 +4771,11 @@ int main(int argc, char** argv) {
         return n > 0 ? n : 0;
     }();
     strata::core::set_primary_device(primary_device);
+    // local: --peer-device is any visible ordinal but the primary (0 is valid once STRATA_PRIMARY_DEVICE moved the primary)
+    if (o.peer_device >= 0 && o.peer_device == primary_device) {
+        std::fprintf(stderr, "strata generate: --peer-device %d is the primary device (STRATA_PRIMARY_DEVICE)\n", o.peer_device);
+        return 2;
+    }
     // parking with --layer-split saves every stage (SavedConversation::stage_images)
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
     // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  KV
@@ -5283,7 +5288,7 @@ int main(int argc, char** argv) {
     }
     // the peer tier is the second card's only user: a layer split or a remote expert cache would put a second engine
     // part (and a second copy of the same experts) on it
-    if (o.peer_device >= 1 && (!o.layer_split.empty() || o.expert_cache_remote[0] > 0)) {
+    if (o.peer_device >= 0 && (!o.layer_split.empty() || o.expert_cache_remote[0] > 0)) {
         std::fprintf(stderr, "strata generate: --peer-device cannot be combined with %s\n",
                      !o.layer_split.empty() ? "--layer-split (use one or the other)"
                                             : "--expert-cache-device1..3 (the peer tier already caches experts there)");
@@ -6593,7 +6598,7 @@ int main(int argc, char** argv) {
                               ? "DFlash2 drafts from the finished window's taps on every stage, so the next window's drafts cannot exist while this one still runs (the speculative window the MTP's chain makes has no DFlash2 counterpart; see RESULTS-DF2MGPU.md)"
                         : o.mtp.empty() || o.spec < 2 ? "it needs the MTP drafter (--mtp, --spec)"
                         : batch_blocks_pw ? "not with --batch slots (STRATA_PW_WITH_BATCH=1 keeps it for the solo path)"
-                        : o.peer_device >= 1 ? "not with --peer-device"
+                        : o.peer_device >= 0 ? "not with --peer-device"
                         : helpers ? "not with the helper caches (--expert-cache-device1..3, --remote-expert-opt)"
                         : nullptr;
         if (off != nullptr) {
@@ -6759,7 +6764,7 @@ int main(int argc, char** argv) {
         // STRATA_PEER_HOT_AT (default 8700, ~ the primary's slots) ranks, every pair with floor((r+1)f) > floor(rf)
         // moves to just after that point: the primary fills past them, the peer (which takes what the primary does
         // not hold, in order) gets them first.
-        if (o.peer_device >= 1) {   // default 0.45 (measured: 0.3-0.6 all better than 0; 0 = off, e.g. for the gate)
+        if (o.peer_device >= 0) {   // default 0.45 (measured: 0.3-0.6 all better than 0; 0 = off, e.g. for the gate)
             const char* ph = std::getenv("STRATA_PEER_HOT");
             const double f = ph ? std::atof(ph) : 0.45;
             const char* pa = std::getenv("STRATA_PEER_HOT_AT");
@@ -10210,7 +10215,10 @@ int main(int argc, char** argv) {
 
     // ---- Multi-GPU: the second GPU's expert tier, filled with the ranked pairs the primary does not hold
     strata::core::PeerExperts peer;
-    if (o.peer_device >= 1) {
+    // local: STRATA_PEER_DECODE=0 keeps the peer for prompt chunks only; decode runs as on one card (no per-layer
+    // round trip to the peer, no peer swaps, the primary may promote experts the peer holds)
+    const bool peer_decode = [] { const char* v = std::getenv("STRATA_PEER_DECODE"); return v == nullptr || std::atoi(v) != 0; }();
+    if (o.peer_device >= 0) {
         if (profile.empty() || srcp == nullptr || o.expert_cache <= 0) {
             std::fprintf(stderr, "strata generate: --peer-device needs --expert-profile and the expert cache\n");
             return 1;
@@ -10241,7 +10249,10 @@ int main(int argc, char** argv) {
     };
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
-    drive.d.peer = peer.valid() ? &peer : nullptr;
+    drive.d.peer = peer.valid() && peer_decode ? &peer : nullptr;
+    if (peer.valid() && !peer_decode)
+        std::fprintf(stderr, "strata generate: STRATA_PEER_DECODE=0: peer GPU %d serves prompt chunks only; decode runs on the primary\n",
+                     peer.device());
     drive.d.hit_cpu_order = o.expert_cache_cpu_order;
     drive.d.split_rows = !o.no_split_rows;
     drive.d.pool = &pool;
@@ -11804,7 +11815,7 @@ int main(int argc, char** argv) {
                         : multi_gpu && srcp == &arena_src ? "not with a layer split in the arena mode"
                         : o.pipeline_windows >= 2 && srcp == &arena_src ? "not with --pipeline-windows 2 in the arena mode"
                         : o.batch > 0 && o.batch_groups > 1 ? "not with --batch-groups (the pipelined slot groups)"
-                        : peer.valid() ? "not with --peer-device"
+                        : peer.valid() && peer_decode ? "not with --peer-device"   // local: a prompt-only peer (STRATA_PEER_DECODE=0) leaves decode to the primary
                         : remote_opt ? "not with --remote-expert-opt"
                         : o.pipeline_windows >= 2 && !pl_async ? "not with --pipeline-windows 2 (STRATA_PIPELINE_ADAPT_ASYNC=0)"
                         : nullptr;

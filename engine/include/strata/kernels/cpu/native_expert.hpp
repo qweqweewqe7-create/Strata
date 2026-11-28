@@ -78,6 +78,16 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
 
+/// local 11/06 (STRATA_CPU_WIDE): several jobs of one expert in one call, each block decoded once for all their tokens
+/// (jobs of >= 2 tokens, default arithmetic).  *_wide_ok: whether this CPU and format take a group-independent kernel for
+/// such a job, so the wide call is bitwise the per-job calls.
+bool native_gu_wide_ok(const NativeFmt& f);
+void native_gu_rows_wide(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
+                         int r0, int r1);
+bool native_down_wide_ok(const NativeFmt& f);
+void native_down_rows_wide(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
+                           int r0, int r1);
+
 /// Same per-token result as the corresponding legacy nt=1 call on this build and CPU.
 /// Kernels that already satisfy this contract retain their grouped execution.
 void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,

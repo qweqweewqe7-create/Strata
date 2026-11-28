@@ -571,6 +571,20 @@ void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* c
     iq4nl256_down_rows_v(vnni_on() ? kIq256Vnni : 0, w, row_bytes, n, hq, nt, out, r0, r1);
 }
 
+// local 11/06 (STRATA_CPU_WIDE): any number of tokens, each block decoded once (bitwise iq4nl256_down_rows per token)
+void iq4nl256_down_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
+                             int r0, int r1) {
+    for (int t0 = 0; t0 < nt; t0 += 64) {
+        const int k = nt - t0 < 64 ? nt - t0 : 64;
+        const block_q8_0* y[64];
+        for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
+#if STRATA_AVXVNNI
+        if (vnni_on()) { vnni::iq4nl_wide(w, row_bytes, n, y, k, out + t0, r0, r1); continue; }
+#endif
+        plain::iq4nl_wide(w, row_bytes, n, y, k, out + t0, r0, r1);
+    }
+}
+
 
 // Singleton-equivalent down accumulation; legacy/VNNI kernels above keep their order.
 namespace {

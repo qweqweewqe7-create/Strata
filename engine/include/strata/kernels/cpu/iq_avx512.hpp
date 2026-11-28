@@ -14,6 +14,10 @@ bool iq512_gather_on() noexcept;
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.
 void iq512_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                    int nt, float* const* ff, int r0, int r1);
+/// local 11/06 (STRATA_CPU_WIDE): iq512_gu_rows for any number of tokens, each block decoded once for all of them; a token's
+/// rows are bitwise iq512_gu_rows' (every NT gives a token the same operations in the same order).
+void iq512_gu_rows_wide(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                        int nt, float* const* ff, int r0, int r1);
 /// out[t][r] = w_r . a[t], rows [r0, r1).
 void iq512_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                 float* const* out, int r0, int r1);

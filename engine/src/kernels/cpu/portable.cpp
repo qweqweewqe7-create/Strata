@@ -98,6 +98,9 @@ void s2_expert_vnni_multi(const uint8_t*, const ActQ* const*, int, float* const*
 void q2_0_gguf_rows_multi(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
     unsupported("the Q2_0 GGUF row kernel");
 }
+void q2_0_gguf_rows_wide(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {   // local 11/06
+    std::abort();
+}
 void q2_0_gguf_rows_multi_avx2(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
     unsupported("the Q2_0 GGUF row kernel");
 }

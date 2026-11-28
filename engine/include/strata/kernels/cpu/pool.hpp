@@ -397,6 +397,18 @@ private:
     ExpertJobMulti* mjobs_ = nullptr;
     int64_t mrows_ = 0;     // rows of the current multi phase across all its experts (n * FF, then n * H)
     int mtasks_ = 1;        // equal row ranges the phase is cut into
+    // local 11/06 STRATA_CPU_WIDE=1: in the native row phases (modes 5/6, not NUMA-sliced) consecutive jobs on the same blob
+    // (a prompt chunk's expert cut into 8-token jobs) are one run, computed in one call that decodes each weight block
+    // once for all their tokens (native_*_rows_wide, q2_0_gguf_rows_wide: bitwise the per-job calls).  The phase's tasks
+    // are then cut by an estimated cost (a decode = kWideDecode tokens) instead of by rows.
+    bool wide_ = false;
+    bool wide_on_ = false;                  // this phase
+    std::vector<int> run_start_;            // run k = jobs [run_start_[k], run_start_[k + 1]) of the batch
+    std::vector<int64_t> run_cum_;          // the cost units before run k (its rows x its cost per row)
+    std::vector<int> run_w_;                // run k's cost per row
+    bool wide_gu_ok_ = false, wide_d_ok_ = false, wide_q2d_ = false;
+    void wide_plan(int nb, int h, int mode);
+    void wide_rows(int k, int r0, int r1);
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][FF];
         ActQ a2[MAXT];

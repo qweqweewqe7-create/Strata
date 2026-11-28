@@ -450,6 +450,9 @@ macro(strata_cpu_native_experts)
   # MODEL-UPDATE: the pool's expert rows per format on T threads against the RAM bandwidth (a benchmark, no test)
   add_executable(kq_cpu_bench src/kernels/cpu/kq_cpu_bench.cpp)
   target_link_libraries(kq_cpu_bench PRIVATE strata_kernels_cpu)
+  # local 11/06 (STRATA_CPU_WIDE): the wide row kernels bitwise against the per-job calls, and the pool end to end
+  add_executable(cpu_wide_test src/kernels/cpu/cpu_wide_test.cpp)
+  target_link_libraries(cpu_wide_test PRIVATE strata_kernels_cpu)
   # round 0216: a hash per (pair, token count, row range) of the pool's native expert calls, to compare a change switched off and on
   add_executable(cpu_dispatch_dump src/kernels/cpu/cpu_dispatch_dump.cpp)
   target_link_libraries(cpu_dispatch_dump PRIVATE strata_kernels_cpu)

@@ -578,6 +578,75 @@ inline void q2g_row_multi(const uint8_t* row, const ActQ* const* a, int nblocks,
     }
     for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(acc[t]) - _mm512_reduce_add_ps(corr[t]);
 }
+// local 11/06 (STRATA_CPU_WIDE): q2g_row_multi for any number of tokens with the row unpacked ONCE: the 64-weight blocks
+// and each 8-block group's scales go to an L1 buffer, then every group of up to 8 tokens runs q2g_row_multi's own loop
+// with the unpack replaced by loads.  A token's operations and their order are q2g_row_multi's exactly, so its result
+// is bitwise the same for any group.
+constexpr int kQ2WideBlocks = 64;   // a row of at most 4096 weights
+struct Q2WideRow {
+    alignas(64) __m512i w[kQ2WideBlocks];
+    alignas(64) __m512 dd[kQ2WideBlocks / 8];
+    __mmask16 m16[kQ2WideBlocks / 8];
+};
+
+inline void q2g_wide_decode(const uint8_t* row, int nblocks, Q2WideRow& R) {
+    const __m512i dup = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+    for (int b0 = 0; b0 < nblocks; b0 += 8) {
+        const int nb = nblocks - b0 < 8 ? nblocks - b0 : 8;
+        const __mmask16 m16 = nb >= 8 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (2 * nb)) - 1u);
+        alignas(16) uint16_t sc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int i = 0; i < nb; ++i) std::memcpy(&sc[i], row + (size_t) (b0 + i) * 18, 2);
+        const __m512 d8 = _mm512_castps256_ps512(_mm256_cvtph_ps(_mm_load_si128((const __m128i*) sc)));
+        R.dd[b0 / 8] = _mm512_maskz_mov_ps(m16, _mm512_permutexvar_ps(dup, d8));
+        R.m16[b0 / 8] = m16;
+        for (int i = 0; i < nb; ++i) R.w[b0 + i] = unpack64_q2_0(row + (size_t) (b0 + i) * 18 + 2);
+    }
+}
+
+template<int NT>
+inline void q2g_wide_group(const Q2WideRow& R, const ActQ* const* a, int nblocks, float* res) {
+    __m512 acc[NT], corr[NT];
+    for (int t = 0; t < NT; ++t) { acc[t] = _mm512_setzero_ps(); corr[t] = _mm512_setzero_ps(); }
+    const __m512i base = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    for (int b0 = 0; b0 < nblocks; b0 += 8) {
+        const int nb = nblocks - b0 < 8 ? nblocks - b0 : 8;
+        const __mmask16 m16 = R.m16[b0 / 8];
+        const __m512 dd = R.dd[b0 / 8];
+        __m512 p[NT];
+        for (int t = 0; t < NT; ++t) {
+            p[t] = _mm512_mul_ps(dd, _mm512_maskz_loadu_ps(m16, a[t]->scale + 2 * b0));
+            corr[t] = _mm512_fmadd_ps(dd, _mm512_maskz_loadu_ps(m16, a[t]->hx + 2 * b0), corr[t]);
+        }
+        for (int i = 0; i < nb; ++i) {
+            const int b = b0 + i;
+            const __m512i w = R.w[b];
+            const __m512i idx = _mm512_add_epi32(base, _mm512_set1_epi32(2 * i));
+            for (int t = 0; t < NT; ++t) {
+                const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w,
+                                                        _mm512_load_si512((const void*) (a[t]->q + b * QK)));
+                acc[t] = _mm512_fmadd_ps(_mm512_permutexvar_ps(idx, p[t]), _mm512_cvtepi32_ps(dot), acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(acc[t]) - _mm512_reduce_add_ps(corr[t]);
+}
+
+inline void q2g_row_wide(const uint8_t* row, const ActQ* const* a, int nblocks, int nt, float* res) {
+    thread_local Q2WideRow R;
+    q2g_wide_decode(row, nblocks, R);
+    int t0 = 0;
+    for (; t0 + 8 <= nt; t0 += 8) q2g_wide_group<8>(R, a + t0, nblocks, res + t0);
+    switch (nt - t0) {
+        case 1: q2g_wide_group<1>(R, a + t0, nblocks, res + t0); break;
+        case 2: q2g_wide_group<2>(R, a + t0, nblocks, res + t0); break;
+        case 3: q2g_wide_group<3>(R, a + t0, nblocks, res + t0); break;
+        case 4: q2g_wide_group<4>(R, a + t0, nblocks, res + t0); break;
+        case 5: q2g_wide_group<5>(R, a + t0, nblocks, res + t0); break;
+        case 6: q2g_wide_group<6>(R, a + t0, nblocks, res + t0); break;
+        case 7: q2g_wide_group<7>(R, a + t0, nblocks, res + t0); break;
+        default: break;
+    }
+}
 template<int NT>
 void q2g_rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, float* const* out, int r0, int r1) {
     float res[NT];
@@ -599,6 +668,23 @@ void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const
         case 6: q2g_rows<6>(w, row_bytes, nblocks, a, out, r0, r1); break;
         case 7: q2g_rows<7>(w, row_bytes, nblocks, a, out, r0, r1); break;
         default: q2g_rows<8>(w, row_bytes, nblocks, a, out, r0, r1); break;
+    }
+}
+
+// local 11/06 (STRATA_CPU_WIDE): any number of tokens, each block unpacked once per 32 (bitwise q2_0_gguf_rows_multi per token)
+void q2_0_gguf_rows_wide(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
+                         int r0, int r1) {
+    if (nblocks > kQ2WideBlocks) {   // a row longer than the buffer: the per-group kernel
+        for (int t0 = 0; t0 < nt; t0 += 8) q2_0_gguf_rows_multi(w, row_bytes, nblocks, a + t0, nt - t0 < 8 ? nt - t0 : 8, out + t0, r0, r1);
+        return;
+    }
+    float res[64];
+    for (int t0 = 0; t0 < nt; t0 += 64) {
+        const int k = nt - t0 < 64 ? nt - t0 : 64;
+        for (int r = r0; r < r1; ++r) {
+            q2g_row_wide(w + (size_t) r * row_bytes, a + t0, nblocks, k, res);
+            for (int t = 0; t < k; ++t) out[t0 + t][r] = res[t];
+        }
     }
 }
 

@@ -655,5 +655,72 @@ STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const bl
     }
 }
 
+
+// local 11/06 (STRATA_CPU_WIDE): iq4nl_rows for any number of tokens with the row decoded ONCE (iq4nl_nt decodes it once
+// per group of four tokens): the blocks' values and |w| go to an L1 buffer, then every group of up to 8 tokens runs
+// iq4nl_rows' own loop with the decode replaced by loads.  A token's operations and their order are iq4nl_rows', so its
+// rows are bitwise the same.
+struct Iq4nlWideRow {
+    alignas(32) __m256i q4[128];
+    alignas(32) __m256i aq[128];
+    float dx[128];
+};
+
+template <int NT> STRATA_ROWS_FN
+void iq4nl_wide_group(const Iq4nlWideRow& R, int nb, const block_q8_0* const* y, float* const* out, int r) {
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m256i q4 = R.q4[ib], aq = R.aq[ib];
+        const float dx = R.dx[ib];
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0& b = y[t][ib];
+            const __m256i q8 = _mm256_loadu_si256((const __m256i*) b.qs);
+            const __m256i p = dot4u(aq, _mm256_sign_epi8(q8, q4));
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * h2f(b.d)), _mm256_cvtepi32_ps(p), accf[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) out[t][r] = hsum8(accf[t]);
+}
+
+STRATA_ROWS_FN void iq4nl_wide(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, int nt,
+                               float* const* out, int r0, int r1) {
+    const int nb = n / QK4_NL;
+    if (nb > 128) {   // a row longer than the buffer: the per-group kernel
+        for (int t0 = 0; t0 < nt; t0 += 4) iq4nl_nt(w, row_bytes, n, y + t0, nt - t0 < 4 ? nt - t0 : 4, out + t0, r0, r1);
+        return;
+    }
+    const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
+    const __m128i m4b = _mm_set1_epi8(0x0f);
+    const int pf = prefetch_distance();
+    thread_local Iq4nlWideRow R;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * row_bytes;
+        for (int ib = 0; ib < nb; ++ib) {
+            const uint8_t* blk = row + (size_t) ib * sizeof(block_iq4_nl);
+            rows_ahead(blk, pf);
+            const __m128i bits = _mm_loadu_si128((const __m128i*) (blk + 2));
+            const __m128i lo = _mm_and_si128(bits, m4b);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(bits, 4), m4b);
+            const __m256i q4 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(values, lo)),
+                                                       _mm_shuffle_epi8(values, hi), 1);
+            R.q4[ib] = q4;
+            R.aq[ib] = _mm256_sign_epi8(q4, q4);
+            R.dx[ib] = h2f(u16(blk));
+        }
+        int t0 = 0;
+        for (; t0 + 8 <= nt; t0 += 8) iq4nl_wide_group<8>(R, nb, y + t0, out + t0, r);
+        switch (nt - t0) {
+            case 1: iq4nl_wide_group<1>(R, nb, y + t0, out + t0, r); break;
+            case 2: iq4nl_wide_group<2>(R, nb, y + t0, out + t0, r); break;
+            case 3: iq4nl_wide_group<3>(R, nb, y + t0, out + t0, r); break;
+            case 4: iq4nl_wide_group<4>(R, nb, y + t0, out + t0, r); break;
+            case 5: iq4nl_wide_group<5>(R, nb, y + t0, out + t0, r); break;
+            case 6: iq4nl_wide_group<6>(R, nb, y + t0, out + t0, r); break;
+            case 7: iq4nl_wide_group<7>(R, nb, y + t0, out + t0, r); break;
+            default: break;
+        }
+    }
+}
 #undef STRATA_ROWS_VNNI
 #undef STRATA_ROWS_FN

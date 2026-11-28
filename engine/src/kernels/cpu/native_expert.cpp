@@ -893,6 +893,38 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     }
 }
 
+// ---- local 11/06 (STRATA_CPU_WIDE): the rows of several jobs of ONE expert (a prompt chunk's expert of 9-32 tokens, cut
+// into 8-token jobs) in one call, each weight block decoded once for all their tokens.  Only where the default
+// arithmetic of every one of those jobs is a kernel whose per-token result does not depend on the group: then the
+// output is bitwise what the per-job calls give.  The *_wide_ok checks repeat native_gu_rows_impl's / native_down_rows_
+// impl's dispatch for a job of >= 2 tokens (a 1-token job keeps its own call: below mt_min it is ggml's dot).
+bool native_gu_wide_ok(const NativeFmt& f) {
+    static const bool avx512 = cpu_avx512_ok() && std::getenv("STRATA_NO_IQ512") == nullptr;
+    static const bool mt_env = std::getenv("STRATA_IQ_MT_MIN") != nullptr;
+    static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
+    if (!avx512 || mt_env || f.tail_off != 0 || tq_rows_own(f.gu_type) || (kq && f.gu_type == 12)) return false;
+    // IQ2_S (22): measured no faster wide on Zen 5 (cpu_wide_test --pool: +1%), so its gate/up rows stay per job;
+    // STRATA_CPU_WIDE_IQ2S=1 takes them too
+    static const bool iq2s = [] { const char* v = std::getenv("STRATA_CPU_WIDE_IQ2S"); return v != nullptr && std::atoi(v) != 0; }();
+    if (f.gu_type == 22 && !iq2s) return false;
+    return iq512_supported(f.gu_type) && native_gu_mt_min(f.gu_type) == 2;
+}
+
+void native_gu_rows_wide(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
+                         int r0, int r1) {
+    iq512_gu_rows_wide(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+}
+
+bool native_down_wide_ok(const NativeFmt& f) {
+    static const bool ok = cpu_avx2_ok() && std::getenv("STRATA_NO_IQ4NL") == nullptr && std::getenv("STRATA_IQ_MT_MIN") == nullptr;
+    return ok && f.d_type == 20 && f.tail_off == 0 && !tq_rows_own(f.d_type);
+}
+
+void native_down_rows_wide(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
+                           int r0, int r1) {
+    iq4nl256_down_rows_wide(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+}
+
 // Keep one dispatch implementation: only width-sensitive IQ kernels need a different arithmetic path.
 // Already invariant kernels (including NVFP4) retain their shared decoding and scale handling.
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,

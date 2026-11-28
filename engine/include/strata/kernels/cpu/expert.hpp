@@ -182,6 +182,10 @@ void s2_expert_vnni_multi(const uint8_t* blob, const ActQ* const* a1, int n_toke
 void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                           float* const* out, int r0, int r1);
 /// The same two for CPUs without AVX-512 (src/kernels/cpu/q2_avx2.cpp, compiled for AVX2 only).
+/// local 11/06 (STRATA_CPU_WIDE): q2_0_gguf_rows_multi for any number of tokens, each block unpacked once per 32 tokens;
+/// bitwise q2_0_gguf_rows_multi per token.  AVX-512 only (the caller checks cpu_avx512_ok()).
+void q2_0_gguf_rows_wide(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
+                         int r0, int r1);
 void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1);
 /// STRATA_Q2_BITPLANE=1 (read once): the AVX-2 Q2_0 kernel reads the bit-plane image instead of the legacy one.
