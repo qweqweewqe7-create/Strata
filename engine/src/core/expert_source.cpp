@@ -5600,7 +5600,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[distinct[q]];
                 if (e < 0 || e >= d.n_expert || minr[q] < tail_rank) continue;
                 if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ||
-                    (d.peer != nullptr && d.peer->has(d.layers, e))) continue;   // resident
+                    (!peer_keep && d.peer != nullptr && d.peer->has(d.layers, e))) continue;   // resident
                 skip_d[q] = true;
                 if (!(d.peer != nullptr && d.peer->has(d.layers, e))) --nmiss;   // a peer-held one was never counted
                 ++d.tail_experts;
@@ -5651,6 +5651,62 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
             for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
         }
+        // Dynamic CPU/Peer load balancing (opt-in): cap peer experts per layer (STRATA_PEER_MAX_EXPERTS=N)
+        // and/or balance max(Peer_time, CPU_time) (STRATA_PEER_BALANCE=1), keeping multi-row experts on
+        // the peer GPU and spilling excess 1-row experts to otherwise idle CPU cores.
+        static const int peer_max_env = [] {
+            const char* v = std::getenv("STRATA_PEER_MAX_EXPERTS");
+            return v != nullptr && *v != '\0' ? std::atoi(v) : 0;
+        }();
+        static const int peer_bal_env = [] {
+            const char* v = std::getenv("STRATA_PEER_BALANCE");
+            return v != nullptr && *v != '\0' ? std::atoi(v) : 0;
+        }();
+        bool peer_allow[kMaxWindowEntries];
+        if (d.peer != nullptr && (peer_max_env > 0 || peer_bal_env > 0)) {
+            int p_idx[kMaxWindowEntries];
+            int p_rows[kMaxWindowEntries];
+            int p_cnt = 0;
+            for (int q = 0; q < nd; ++q) {
+                peer_allow[q] = false;
+                if (skip_d[q]) continue;
+                const int32_t e = ids[distinct[q]];
+                if (e >= 0 && e < d.n_expert &&
+                    d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                    d.peer->has(d.layers, e)) {
+                    int rc = 0;
+                    for (int64_t i = distinct[q]; i < n; ++i)
+                        if (first_of[i] == distinct[q]) ++rc;
+                    p_idx[p_cnt] = q;
+                    p_rows[p_cnt] = rc;
+                    ++p_cnt;
+                }
+            }
+            int keep_p = p_cnt;
+            if (peer_bal_env > 0 && p_cnt > 0) {
+                // Model: peer_us ≈ ovh + 18 * P, cpu_us ≈ 43 * (cpu_base + (p_cnt - P))
+                // Balance at P* = (43 * (cpu_base + p_cnt) - ovh) / 61; skip peer entirely if 1 single-row expert & 0 CPU.
+                const int cpu_base = std::max(0, nmiss - m);
+                const int ovh = peer_bal_env > 1 ? peer_bal_env : 55;
+                if (p_cnt == 1 && cpu_base == 0 && p_rows[0] == 1) {
+                    keep_p = 0;
+                } else {
+                    const int num = 43 * (cpu_base + p_cnt) - ovh + 30;
+                    keep_p = std::clamp(num > 0 ? num / 61 : 0, 0, p_cnt);
+                }
+            }
+            if (peer_max_env > 0 && keep_p > peer_max_env) keep_p = peer_max_env;
+            if (keep_p >= p_cnt) {
+                for (int j = 0; j < p_cnt; ++j) peer_allow[p_idx[j]] = true;
+            } else if (keep_p > 0) {
+                int ord[kMaxWindowEntries];
+                for (int j = 0; j < p_cnt; ++j) ord[j] = j;
+                std::stable_sort(ord, ord + p_cnt, [&](int a, int b) { return p_rows[a] > p_rows[b]; });
+                for (int j = 0; j < keep_p; ++j) peer_allow[p_idx[ord[j]]] = true;
+            }
+        } else {
+            for (int q = 0; q < nd; ++q) peer_allow[q] = true;
+        }
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
@@ -5668,7 +5724,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
-                    kd = 2;                        // multi-GPU: the second GPU computes it
+                    kd = peer_allow[q] ? 2 : -1;   // multi-GPU: peer GPU, or spilled to idle CPU cores by load balancer
                 } else if (helper_holds(e)) {
                     // left to the helper: kind -1 until RemoteExperts::begin() claims the row (see above)
                 } else if (d.fs != nullptr && d.fs->take(d.layers, e, ptr)) {

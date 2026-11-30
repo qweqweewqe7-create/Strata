@@ -15627,7 +15627,7 @@ int main(int argc, char** argv) {
         const bool a_self = o.adapt_async_self && !o.adapt_async && a_arena && !drive.d.usage.empty();
         if ((o.adapt_async || a_self) && !drive.d.usage.empty() &&
             ((src.complement_ready() && src.exchange_capacity() >= 2 * a_cap) || a_arena)) {
-            ahomes.push_back({&xcache, adapt_stream, adapt_ev, 0, false});
+            ahomes.push_back({&xcache, adapt_stream, adapt_ev, primary_device, false});
             for (auto& st : stages) ahomes.push_back({&st->cache, st->adapt_stream, st->adapt_ev, st->dev, false});
             if (o.adapt_async) {
                 ajob = std::make_unique<JobThread>();

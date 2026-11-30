@@ -155,10 +155,17 @@ private:
     uint32_t* d_h_err_ = nullptr;
     uint32_t* d_done_cnt_ = nullptr;                  ///< device [1]: atomic block counter for scatter_done
     cudaGraphExec_t chain_exec_ = nullptr;
+    bool chain_capture_tried_ = false;
     const float* last_x_host_ = nullptr;
     uint64_t last_x_dev_ = 0;
     float* last_out_host_ = nullptr;
     uint64_t last_out_dev_ = 0;
+    // Opt-in STRATA_PEER_PROFILE=1 per-stage GPU timestamps (zero overhead when off)
+    bool prof_on_ = false;
+    uint64_t* d_prof_ = nullptr;
+    std::vector<uint64_t> h_prof_;
+    double prof_ms_[4] = {};   // [0]=quant, [1]=experts(gu+swiglu+down), [2]=scatter_done, [3]=wait_plan
+    int64_t prof_wins_ = 0;
 };
 
 }  // namespace strata::core

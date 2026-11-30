@@ -177,6 +177,7 @@ void PeerExperts::close() {
         if (d_q8_) cudaFree(d_q8_);
         if (d_scratch_) cudaFree(d_scratch_);
         if (d_done_cnt_) cudaFree(d_done_cnt_);
+        if (d_prof_) cudaFree(d_prof_);
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
@@ -205,7 +206,13 @@ void PeerExperts::close() {
     h_abort_ = d_h_abort_ = nullptr;
     h_err_ = d_h_err_ = nullptr;
     d_done_cnt_ = nullptr;
+    d_prof_ = nullptr;
+    h_prof_.clear();
+    prof_on_ = false;
+    prof_wins_ = 0;
+    for (double& v : prof_ms_) v = 0.0;
     chain_exec_ = nullptr;
+    chain_capture_tried_ = false;
     chain_ready_ = false;
     chain_active_ = false;
     win_gen_ = 0;
@@ -367,6 +374,13 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
             h_abort_ = (uint32_t*) p_ab; d_h_abort_ = (uint32_t*) dp_ab;
             h_err_ = (uint32_t*) p_er; d_h_err_ = (uint32_t*) dp_er;
             if (!cok) { close(); return false; }
+            if (const char* pe = std::getenv("STRATA_PEER_PROFILE"); pe != nullptr && std::atoi(pe) != 0) {
+                if (cudaMalloc((void**) &d_prof_, (size_t) n_layers_ * 5 * sizeof(uint64_t)) == cudaSuccess) {
+                    cudaMemset(d_prof_, 0, (size_t) n_layers_ * 5 * sizeof(uint64_t));
+                    h_prof_.assign((size_t) n_layers_ * 5, 0ull);
+                    prof_on_ = true;
+                }
+            }
             chain_ready_ = true;
             std::fprintf(stderr, "strata: peer GPU %d: P1 pre-enqueued doorbell chain enabled (STRATA_PEER_CHAIN=%d, %lld layers)\n",
                          device_, cm, (long long) n_layers_);
@@ -397,18 +411,24 @@ bool PeerExperts::begin_window(std::string& err) {
             const auto& f = lay.fmt[(size_t) l];
             auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
             if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
+            if (prof_on_) strata::kernels::peer_stamp(d_prof_, (int) (l * 5 + 0), s);
             strata::kernels::peer_wait_plan(d_h_doorbell_ + l, d_h_gen_, d_h_abort_, d_h_err_, hm_ring + l, dm, s);
+            if (prof_on_) strata::kernels::peer_stamp(d_prof_, (int) (l * 5 + 1), s);
             strata::kernels::peer_quant_q8_1(dm, H, d_q8_, s);
-            // Pass gg as cap_groups for strided expdec/multi kernels so expdec_rows_per_block picks 16 rows/block
-            // (full CU occupancy on 9060 XT) instead of collapsing grid.x to 5 blocks/expert for CAP=160.
-            const int64_t cg = (f.gu_type == 12 || f.gu_type == 13) ? CAP : gg;
-            strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, cg, CAP, d_q8_,
-                                                   d_scratch_, d_out_, s, gg);
-            strata::kernels::peer_scatter_done(d_out_, dm, H, d_done_cnt_, d_h_done_ + l, s);
+            if (prof_on_) strata::kernels::peer_stamp(d_prof_, (int) (l * 5 + 2), s);
+            // Pass CAP as cap_groups so non-striding paths (v2/v2k/AMD/LDS) stay guarded off; expdec uses gy (gg) for rows_per_block.
+            const bool direct_done = strata::kernels::peer_expert_grouped_chain(
+                L, dm, CAP, CAP, d_q8_, d_scratch_, d_out_, d_done_cnt_, d_h_done_ + l, s, gg);
+            if (prof_on_) strata::kernels::peer_stamp(d_prof_, (int) (l * 5 + 3), s);
+            if (!direct_done) {
+                strata::kernels::peer_scatter_done(d_out_, dm, H, d_done_cnt_, d_h_done_ + l, s);
+            }
+            if (prof_on_) strata::kernels::peer_stamp(d_prof_, (int) (l * 5 + 4), s);
         }
     };
     On on(device_);
-    if (chain_mode_env() == 1 && chain_exec_ == nullptr) {
+    if (chain_mode_env() == 1 && chain_exec_ == nullptr && !chain_capture_tried_) {
+        chain_capture_tried_ = true;
         cudaGraph_t graph = nullptr;
         if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
             enqueue_all(stream_);
@@ -465,6 +485,26 @@ void PeerExperts::end_window() {
     {
         On on(device_);
         (void) cudaStreamSynchronize(stream_);
+        if (prof_on_ && d_prof_ != nullptr && chain_next_layer_ == n_layers_) {
+            if (cudaMemcpy(h_prof_.data(), d_prof_, h_prof_.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                for (int64_t l = 0; l < n_layers_; ++l) {
+                    const uint64_t* t = h_prof_.data() + l * 5;
+                    if (t[4] >= t[0]) {
+                        prof_ms_[3] += (double) (t[1] - t[0]) * 1e-6;
+                        prof_ms_[0] += (double) (t[2] - t[1]) * 1e-6;
+                        prof_ms_[1] += (double) (t[3] - t[2]) * 1e-6;
+                        prof_ms_[2] += (double) (t[4] - t[3]) * 1e-6;
+                    }
+                }
+                ++prof_wins_;
+                if ((prof_wins_ & 31) == 0) {
+                    const double w = (double) prof_wins_;
+                    std::fprintf(stderr, "strata peer profile (%lld windows, ms/window): wait_plan %.2f | quant %.2f | experts %.2f | scatter %.2f | active %.2f\n",
+                                 (long long) prof_wins_, prof_ms_[3] / w, prof_ms_[0] / w, prof_ms_[1] / w, prof_ms_[2] / w,
+                                 (prof_ms_[0] + prof_ms_[1] + prof_ms_[2]) / w);
+                }
+            }
+        }
     }
     chain_active_ = false;
     launched_rows_ = 0;
@@ -507,6 +547,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         }
         Meta& m = ring[layer];
         int groups = 0, rows = 0;
+        uint32_t tok_mask = 0u;
         for (int64_t i = 0; i < n; ++i) {
             if (kind[i] != 2) continue;
             bool seen = false;
@@ -519,9 +560,11 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
             m.start[groups] = rows;
             for (int64_t j = i; j < n; ++j)
                 if (kind[j] == 2 && ids[j] == ids[i]) {
+                    const int32_t tk = (int32_t) (j / k);
                     m.dst[rows] = rows;
-                    m.tok[rows] = (int32_t) (j / k);
+                    m.tok[rows] = tk;
                     m.out_row[rows] = (int32_t) j;
+                    if (tk >= 0 && tk < 32) tok_mask |= (1u << (uint32_t) tk);
                     ++rows;
                 }
             ++groups;
@@ -534,6 +577,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
             m.count[2] = 0;
             m.x_ptr = 0;
             m.out_ptr = 0;
+            m.tok_mask = 0u;
             std::atomic_thread_fence(std::memory_order_release);
             ((volatile uint32_t*) h_doorbell_)[layer] = win_gen_;
             chain_next_layer_ = layer + 1;
@@ -567,6 +611,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         m.count[2] = (int32_t) n_tok;
         m.x_ptr = x_dev;
         m.out_ptr = out_dev;
+        m.tok_mask = tok_mask;
         entries_ += rows;
         launched_rows_ = rows;
         launched_layer_ = layer;
@@ -640,6 +685,11 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
 }
 
 bool PeerExperts::finish(float* out, std::string& err) {
+    if (chain_active_ && *(const volatile uint32_t*) h_err_ != 0u) {
+        err = "peer experts: chain GPU reported timeout/error";
+        launched_rows_ = 0;
+        return false;
+    }
     if (launched_rows_ == 0) return true;
     ++launches;
     const auto t0 = std::chrono::steady_clock::now();

@@ -206,12 +206,19 @@ struct PeerChainMeta {
     int32_t out_row[kCap];
     uint64_t x_ptr;        // device-accessible mapped pointer to x (n_tok x n_embd floats)
     uint64_t out_ptr;      // device-accessible mapped pointer to out (entries x n_embd floats)
+    uint32_t tok_mask;     // bit t set iff token t has >= 1 peer entry
+    uint32_t pad_;
 };
 
 void peer_wait_plan(const uint32_t* h_doorbell, const uint32_t* h_gen, const uint32_t* h_abort, uint32_t* h_err,
                     const PeerChainMeta* h_meta, PeerChainMeta* d_meta, void* stream);
 void peer_quant_q8_1(const PeerChainMeta* d_meta, int64_t n_embd, void* d_q8, void* stream);
+/// Runs peer grouped experts; returns true when fused direct-to-host down+done handled scatter & h_done.
+bool peer_expert_grouped_chain(const NativeExpertLayout& L, const PeerChainMeta* d_meta, int64_t cap_groups,
+                               int64_t cap_entries, const void* x_q8_1, void* scratch, float* d_out,
+                               uint32_t* d_done_cnt, uint32_t* h_done, void* stream, int64_t grid_groups);
 void peer_scatter_done(const float* d_out, const PeerChainMeta* d_meta, int64_t n_embd, uint32_t* d_done_cnt,
                        uint32_t* h_done, void* stream);
+void peer_stamp(uint64_t* d_stamps, int idx, void* stream);
 
 }  // namespace strata::kernels

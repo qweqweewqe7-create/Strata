@@ -1911,7 +1911,16 @@ __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t val
         __threadfence_system();
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    if (((uintptr_t) dst & 15) == 0 && ((uintptr_t) src & 15) == 0) {
+        const int n4 = n >> 2;
+        int4* d4 = (int4*) dst;
+        const int4* s4 = const_cast<const int4*>((const volatile int4*) src);
+        for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) d4[i] = s4[i];
+        const int base = n4 << 2;
+        for (int i = base + (int) threadIdx.x; i < n; i += (int) blockDim.x) dst[i] = src[i];
+    } else {
+        for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) dst[i] = src[i];
+    }
 }
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,

@@ -76,6 +76,248 @@ static_assert(sizeof(SharedArenaHeader) <= kSharedArenaHeaderBytes);
 // Shared-section views: MapViewOfFile address -> the section handle, so release() unmaps and closes instead of VirtualFree.
 std::mutex g_views_mu;
 std::map<void*, HANDLE> g_views;
+
+#ifndef MEM_RESERVE_PLACEHOLDER
+#define MEM_RESERVE_PLACEHOLDER 0x00040000
+#endif
+#ifndef MEM_PRESERVE_PLACEHOLDER
+#define MEM_PRESERVE_PLACEHOLDER 0x00000002
+#endif
+#ifndef MEM_REPLACE_PLACEHOLDER
+#define MEM_REPLACE_PLACEHOLDER 0x00004000
+#endif
+#ifndef SEC_LARGE_PAGES
+#define SEC_LARGE_PAGES 0x80000000
+#endif
+
+struct HybridSegment {
+    uint64_t off = 0;
+    uint64_t bytes = 0;
+    void* ptr = nullptr;
+    HANDLE section = nullptr;   // non-null => MapViewOfFile3(SEC_LARGE_PAGES), null => VirtualAlloc2 4 KB
+    bool is_large = false;
+};
+
+struct HybridArena {
+    std::vector<HybridSegment> segs;
+    std::vector<std::pair<void*, uint64_t>> locked_ranges;
+};
+
+std::mutex g_hybrid_mu;
+std::map<void*, HybridArena> g_hybrid_arenas;
+
+bool is_hybrid_arena(void* base) {
+    std::lock_guard<std::mutex> lk(g_hybrid_mu);
+    return g_hybrid_arenas.find(base) != g_hybrid_arenas.end();
+}
+
+bool unlock_hybrid_locked_ranges(void* base) {
+    std::vector<std::pair<void*, uint64_t>> ranges;
+    {
+        std::lock_guard<std::mutex> lk(g_hybrid_mu);
+        auto it = g_hybrid_arenas.find(base);
+        if (it == g_hybrid_arenas.end()) return false;
+        ranges.swap(it->second.locked_ranges);
+    }
+    for (const auto& r : ranges) strata::platform::unlock_resident(r.first, r.second);
+    return true;
+}
+
+bool lock_hybrid_tail(void* base, uint64_t start_off, uint64_t len, uint64_t& locked_bytes, std::string& note) {
+    std::vector<std::pair<void*, uint64_t>> normal_ranges;
+    {
+        std::lock_guard<std::mutex> lk(g_hybrid_mu);
+        auto it = g_hybrid_arenas.find(base);
+        if (it == g_hybrid_arenas.end()) return false;
+        const uint64_t end_off = start_off + len;
+        for (const auto& s : it->second.segs) {
+            if (s.is_large) continue;
+            const uint64_t a = (std::max)(start_off, s.off);
+            const uint64_t b = (std::min)(end_off, s.off + s.bytes);
+            if (a < b) normal_ranges.emplace_back((uint8_t*) base + a, b - a);
+        }
+    }
+    if (normal_ranges.empty()) {
+        locked_bytes = 0;
+        note = "unpinned tail is in large pages (resident without a lock); " + note;
+        return true;
+    }
+    const strata::platform::LockResult lr = strata::platform::lock_resident_ranges(normal_ranges);
+    locked_bytes = lr.locked_bytes;
+    note = lr.note + "; " + note;
+    if (lr.locked_bytes > 0) {
+        std::lock_guard<std::mutex> lk(g_hybrid_mu);
+        auto it = g_hybrid_arenas.find(base);
+        if (it != g_hybrid_arenas.end()) it->second.locked_ranges = std::move(normal_ranges);
+    }
+    return true;
+}
+
+bool enable_win_privilege(const wchar_t* name) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
+    TOKEN_PRIVILEGES tp{};
+    tp.PrivilegeCount = 1;
+    bool ok = false;
+    if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid)) {
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr) && GetLastError() == ERROR_SUCCESS)
+            ok = true;
+    }
+    CloseHandle(tok);
+    return ok;
+}
+
+// Best-effort Windows Standby List purge so fragmented file cache (e.g. after running other ML apps) coalesces
+// back into 2 MiB physical blocks before retrying MEM_LARGE_PAGES.  Requires SeProfileSingleProcessPrivilege
+// (available when elevated or granted via Local Security Policy); silently no-ops when the token lacks it.
+bool try_purge_standby_list() {
+    const char* env = std::getenv("STRATA_LARGEPAGES_PURGE");
+    if (env != nullptr && env[0] == '0') return false;
+    if (!enable_win_privilege(L"SeProfileSingleProcessPrivilege")) return false;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    using PFN_NtSetSystemInformation = LONG(NTAPI*)(ULONG, PVOID, ULONG);
+    auto pNtSetSystemInformation =
+        (PFN_NtSetSystemInformation) (void*) GetProcAddress(ntdll, "NtSetSystemInformation");
+    if (!pNtSetSystemInformation) return false;
+    constexpr ULONG kSystemMemoryListInformation = 80;
+    ULONG cmd_flush = 3;   // MemoryFlushModifiedList
+    ULONG cmd_purge = 4;   // MemoryPurgeStandbyList
+    const LONG st1 = pNtSetSystemInformation(kSystemMemoryListInformation, &cmd_flush, sizeof(cmd_flush));
+    const LONG st2 = pNtSetSystemInformation(kSystemMemoryListInformation, &cmd_purge, sizeof(cmd_purge));
+    return st1 >= 0 || st2 >= 0;
+}
+
+// Hybrid 2 MiB + 4 KiB placeholder arena: when full single-VAD MEM_LARGE_PAGES fails (ERROR_NO_SYSTEM_RESOURCES),
+// split one contiguous virtual placeholder ONLY at exact 2 MiB-aligned layer boundaries from `bounds`, back as
+// many segments as possible with SEC_LARGE_PAGES sections (First-Fit Decreasing by segment size), and fill the
+// remaining segments with 4 KB VirtualAlloc2 commits.  No layer slice ever straddles a VAD boundary.
+void* try_reserve_hybrid_large_pages(uint64_t bytes, SIZE_T large, const std::vector<uint64_t>& bounds,
+                                     PageBacking& got, std::string& note) {
+    const char* env = std::getenv("STRATA_LARGEPAGES_HYBRID");
+    if (env != nullptr && env[0] == '0') return nullptr;
+    if (large == 0 || bounds.size() < 2) return nullptr;
+
+    const uint64_t lbytes = ((bytes + (uint64_t) large - 1) / (uint64_t) large) * (uint64_t) large;
+    std::vector<uint64_t> cuts;
+    cuts.push_back(0);
+    for (uint64_t b : bounds) {
+        if (b > 0 && b < bytes && (b % (uint64_t) large) == 0 && b > cuts.back())
+            cuts.push_back(b);
+    }
+    if (lbytes > cuts.back()) cuts.push_back(lbytes);
+    if (cuts.size() < 3) return nullptr;   // no interior 2 MiB-aligned layer boundary to split at
+
+    HMODULE kbase = GetModuleHandleW(L"kernelbase.dll");
+    if (!kbase) kbase = LoadLibraryW(L"kernelbase.dll");
+    if (!kbase) return nullptr;
+    using PFN_VirtualAlloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
+    using PFN_MapViewOfFile3 = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+    auto pVirtualAlloc2 = (PFN_VirtualAlloc2) (void*) GetProcAddress(kbase, "VirtualAlloc2");
+    auto pMapViewOfFile3 = (PFN_MapViewOfFile3) (void*) GetProcAddress(kbase, "MapViewOfFile3");
+    if (!pVirtualAlloc2 || !pMapViewOfFile3) return nullptr;
+
+    void* base = pVirtualAlloc2(nullptr, nullptr, (SIZE_T) lbytes, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                                PAGE_NOACCESS, nullptr, 0);
+    if (!base) return nullptr;
+
+    const size_t nseg = cuts.size() - 1;
+    std::vector<HybridSegment> segs(nseg);
+    for (size_t i = 0; i < nseg; ++i) {
+        segs[i].off = cuts[i];
+        segs[i].bytes = cuts[i + 1] - cuts[i];
+        segs[i].ptr = (uint8_t*) base + cuts[i];
+    }
+
+    auto cleanup_placeholders = [&](size_t split_count) {
+        // Regions [0..split_count-1] are individual placeholders/backed views; the unsplit tail starts at split_count.
+        for (size_t i = 0; i < split_count; ++i) {
+            if (segs[i].section != nullptr) {
+                UnmapViewOfFile(segs[i].ptr);
+                CloseHandle(segs[i].section);
+            } else {
+                VirtualFree(segs[i].ptr, 0, MEM_RELEASE);
+            }
+        }
+        if (split_count < nseg) {
+            VirtualFree(segs[split_count].ptr, 0, MEM_RELEASE);
+        }
+    };
+
+    for (size_t i = 0; i + 1 < nseg; ++i) {
+        if (!VirtualFree(segs[i].ptr, (SIZE_T) segs[i].bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            cleanup_placeholders(i);
+            return nullptr;
+        }
+    }
+
+    // First-Fit Decreasing by segment size maximizes total 2 MiB coverage when physical RAM is fragmented.
+    std::vector<size_t> order(nseg);
+    for (size_t i = 0; i < nseg; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return segs[a].bytes > segs[b].bytes; });
+
+    uint64_t large_bytes = 0;
+    size_t large_segs = 0;
+    for (size_t idx : order) {
+        auto& s = segs[idx];
+        HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT | SEC_LARGE_PAGES,
+                                      (DWORD) (s.bytes >> 32), (DWORD) (s.bytes & 0xffffffffu), nullptr);
+        if (h != nullptr) {
+            void* view = pMapViewOfFile3(h, nullptr, s.ptr, 0, (SIZE_T) s.bytes, MEM_REPLACE_PLACEHOLDER,
+                                         PAGE_READWRITE, nullptr, 0);
+            if (view == s.ptr) {
+                s.section = h;
+                s.is_large = true;
+                large_bytes += s.bytes;
+                ++large_segs;
+                continue;
+            }
+            CloseHandle(h);
+        }
+    }
+
+    if (large_segs == 0) {
+        // Nothing fit in 2 MiB pages: release placeholders and let caller use single-VAD 4 KB VirtualAlloc.
+        cleanup_placeholders(nseg);
+        return nullptr;
+    }
+
+    // Replace all remaining placeholders with 4 KB committed memory.
+    for (size_t i = 0; i < nseg; ++i) {
+        if (segs[i].is_large) continue;
+        void* p4k = pVirtualAlloc2(nullptr, segs[i].ptr, (SIZE_T) segs[i].bytes,
+                                   MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+        if (p4k != segs[i].ptr) {
+            cleanup_placeholders(nseg);
+            return nullptr;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_hybrid_mu);
+        HybridArena ha;
+        ha.segs = std::move(segs);
+        g_hybrid_arenas[base] = std::move(ha);
+    }
+
+    char buf[256];
+    const double lg_gib = (double) large_bytes / (double) (1ull << 30);
+    const double tot_gib = (double) lbytes / (double) (1ull << 30);
+    if (large_segs == nseg) {
+        got = PageBacking::LargePages;
+        std::snprintf(buf, sizeof buf, "hybrid large pages: %.2f / %.2f GiB in 2 MiB pages (%zu/%zu segments)",
+                      lg_gib, tot_gib, large_segs, nseg);
+    } else {
+        got = PageBacking::NormalPages;
+        const double nrm_gib = (double) (lbytes - large_bytes) / (double) (1ull << 30);
+        std::snprintf(buf, sizeof buf,
+                      "hybrid large pages: %.2f / %.2f GiB in 2 MiB pages (%zu/%zu segments), %.2f GiB in 4 KB pages",
+                      lg_gib, tot_gib, large_segs, nseg, nrm_gib);
+    }
+    note = buf;
+    return base;
+}
 #endif
 
 #ifndef _WIN32
@@ -158,7 +400,7 @@ bool numa_arena_usable(uint64_t bytes);
 // hugepage-aligned file size and arena offset rather than the 4 KiB header layout used here.
 void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::string& shared_file,
               uint64_t shared_pack_hash, void*& mapping_base, uint64_t& mapping_bytes,
-              bool numa_placeable) {
+              bool numa_placeable, const std::vector<uint64_t>& bounds) {
     mapping_base = nullptr;
     mapping_bytes = 0;
 
@@ -299,11 +541,32 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             note = "large pages (" + std::to_string((unsigned long long) large) + " B)";
             return p;
         }
+        DWORD err = GetLastError();
+        bool purged = false;
+        if (err == ERROR_NO_SYSTEM_RESOURCES && try_purge_standby_list()) {
+            purged = true;
+            p = VirtualAlloc(nullptr, lbytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+            if (p) {
+                got = PageBacking::LargePages;
+                note = "large pages (" + std::to_string((unsigned long long) large) +
+                       " B; recovered via Standby List purge)";
+                return p;
+            }
+            err = GetLastError();
+        }
+        if (err == ERROR_NO_SYSTEM_RESOURCES) {
+            std::string hnote;
+            void* hp = try_reserve_hybrid_large_pages(bytes, large, bounds, got, hnote);
+            if (hp) {
+                note = hnote + (purged ? " (after Standby List purge)" : "");
+                return hp;
+            }
+        }
         // 1450 (ERROR_NO_SYSTEM_RESOURCES) is the large-page pool saying no, 87 is a size that is not a
         // multiple of the minimum, 1314 is the privilege: without the byte count the three read as one bug.
         note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B (GetLargePageMinimum=" +
                std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
-               std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
+               std::to_string((unsigned long long) err) + "); using 4 KB pages";
     } else if (numa_arena) {
         note = "large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages";
     } else if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) {
@@ -315,6 +578,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     got = PageBacking::NormalPages;
     return p;
 #else
+    (void) bounds;
     if (!shared_file.empty()) {
         if (shared_pack_hash == 0) {
             note = "shared arena requires a nonzero pack hash";
@@ -570,6 +834,29 @@ void release(void* p, uint64_t bytes) {
     if (section != nullptr) {          // a shared-section view: the pages stay while another engine has the section
         UnmapViewOfFile(p);
         CloseHandle(section);
+        return;
+    }
+    HybridArena hybrid;
+    bool was_hybrid = false;
+    {
+        std::lock_guard<std::mutex> lk(g_hybrid_mu);
+        auto it = g_hybrid_arenas.find(p);
+        if (it != g_hybrid_arenas.end()) {
+            hybrid = std::move(it->second);
+            g_hybrid_arenas.erase(it);
+            was_hybrid = true;
+        }
+    }
+    if (was_hybrid) {
+        for (const auto& r : hybrid.locked_ranges) strata::platform::unlock_resident(r.first, r.second);
+        for (const auto& s : hybrid.segs) {
+            if (s.section != nullptr) {
+                UnmapViewOfFile(s.ptr);
+                CloseHandle(s.section);
+            } else {
+                VirtualFree(s.ptr, 0, MEM_RELEASE);
+            }
+        }
         return;
     }
     VirtualFree(p, 0, MEM_RELEASE);
@@ -1032,7 +1319,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                          uint64_t shared_pack_hash) : capacity(bytes) {
     if (bytes == 0) return;
     base = reserve(bytes, backing, note, shared_file, shared_pack_hash, mapping_base, mapping_bytes,
-                      /*numa_placeable=*/true);
+                   /*numa_placeable=*/true, bounds);
     if (!shared_file.empty() && base != nullptr && mapping_base != nullptr)
         shared_state = reinterpret_cast<std::atomic<uint64_t>*>(static_cast<char*>(mapping_base) +
                                                                 offsetof(SharedArenaHeader, reserved));
@@ -1074,9 +1361,17 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
         if (backing == PageBacking::LargePages) {
             note = "large pages are resident without a lock; " + note;
         } else if (env == nullptr || std::string(env) != "0") {
+#ifdef _WIN32
+            if (!lock_hybrid_tail(base, 0, bytes, locked_bytes, note)) {
+                const strata::platform::LockResult lr = strata::platform::lock_resident((uint8_t*) base, bytes);
+                locked_bytes = lr.locked_bytes;
+                note = lr.note + "; " + note;
+            }
+#else
             const strata::platform::LockResult lr = strata::platform::lock_resident((uint8_t*) base, bytes);
             locked_bytes = lr.locked_bytes;
             note = lr.note + "; " + note;
+#endif
         } else {
             note = "arena lock disabled (STRATA_ARENA_LOCK=0); " + note;
         }
@@ -1094,12 +1389,17 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             cap_why = "by STRATA_ARENA_PIN_GIB";
         }
         const bool capped = cap > 0 && cap < bytes && bounds.size() >= 2;
-        const cudaError_t e = capped ? cudaSuccess :
+#ifdef _WIN32
+        const bool hybrid_sliced = !capped && is_hybrid_arena(base) && bounds.size() >= 2;
+#else
+        const bool hybrid_sliced = false;
+#endif
+        const cudaError_t e = (capped || hybrid_sliced) ? cudaSuccess :
             register_range(*this, base, bytes);
-        if (!capped && e == cudaSuccess) {
+        if (!capped && !hybrid_sliced && e == cudaSuccess) {
             note = "cudaHostRegister PORTABLE ok; " + note;
             registered_bytes = bytes;
-        } else if (bounds.size() >= 2 && (capped || clear_error())) {
+        } else if (bounds.size() >= 2 && (capped || hybrid_sliced || clear_error())) {
             // Plan v0.3 P5: the whole range is refused, so pin it slice by slice from the start.  The rest stays
             // resident through the working-set lock below.  (P6: slices may differ in size, one per layer.)
             slice_bytes = 1;   // sliced; the uniform constructor records the size
@@ -1126,9 +1426,10 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             char gib[32];
             std::snprintf(gib, sizeof gib, "%.1f", (double) limit / (double) (1ull << 30));
             note = (capped ? "cudaHostRegister limited to " + std::to_string(cap >> 30) + " GiB " + cap_why + "; " :
-                             "cudaHostRegister of the whole arena FAILED (" + std::string(cudaGetErrorString(e)) + "); " +
-                             (limited ? "slices capped at " + std::string(gib) + " GiB (" + limit_why +
-                                        "; STRATA_ARENA_PIN_GIB=auto; N sets a cap; #243); " : std::string())) +
+                    hybrid_sliced ? "cudaHostRegister per layer (hybrid arena); " :
+                                    "cudaHostRegister of the whole arena FAILED (" + std::string(cudaGetErrorString(e)) + "); " +
+                                    (limited ? "slices capped at " + std::string(gib) + " GiB (" + limit_why +
+                                               "; STRATA_ARENA_PIN_GIB=auto; N sets a cap; #243); " : std::string())) +
                    std::to_string(registered_slices) + " slices pinned (" + std::to_string(registered_bytes >> 30) +
                    " GiB); " + note;
             if (registered_bytes < bytes) {
@@ -1136,10 +1437,19 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                 if (backing == PageBacking::LargePages) {   // #779: large pages cannot be paged out: nothing to lock
                     note = "large pages are resident without a lock; " + note;
                 } else if (env == nullptr || std::string(env) != "0") {
+#ifdef _WIN32
+                    if (!lock_hybrid_tail(base, registered_bytes, bytes - registered_bytes, locked_bytes, note)) {
+                        const strata::platform::LockResult lr =
+                            strata::platform::lock_resident((uint8_t*) base + registered_bytes, bytes - registered_bytes);
+                        locked_bytes = lr.locked_bytes;
+                        note = lr.note + "; " + note;
+                    }
+#else
                     const strata::platform::LockResult lr =
                         strata::platform::lock_resident((uint8_t*) base + registered_bytes, bytes - registered_bytes);
                     locked_bytes = lr.locked_bytes;
                     note = lr.note + "; " + note;
+#endif
                 }
             }
         } else {
@@ -1179,8 +1489,9 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
                          uint64_t shared_pack_hash) : capacity(bytes) {
     by_need = true;
     if (bytes == 0) return;
+    static const std::vector<uint64_t> kNoBounds;
     base = reserve(bytes, backing, note, shared_file, shared_pack_hash, mapping_base, mapping_bytes,
-                      /*numa_placeable=*/false);
+                   /*numa_placeable=*/false, kNoBounds);
     if (!shared_file.empty() && base != nullptr && mapping_base != nullptr)
         shared_state = reinterpret_cast<std::atomic<uint64_t>*>(static_cast<char*>(mapping_base) +
                                                                 offsetof(SharedArenaHeader, reserved));
@@ -1275,7 +1586,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, De
     : capacity(bytes), bounds_(bounds) {
     if (bytes == 0 || bounds.size() < 2) return;
     base = reserve(bytes, backing, note, std::string{}, 0, mapping_base, mapping_bytes,
-                   /*numa_placeable=*/true);
+                   /*numa_placeable=*/true, bounds);
     if (base != nullptr && mapping_base == nullptr) {
         mapping_base = base;
         mapping_bytes = bytes;
@@ -1313,10 +1624,19 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
         if (backing == PageBacking::LargePages) {           // #779: large pages cannot be paged out: nothing to lock
             note = "large pages are resident without a lock; " + note;
         } else if (env == nullptr || std::string(env) != "0") {
+#ifdef _WIN32
+            if (!lock_hybrid_tail(base, registered_bytes, capacity - registered_bytes, locked_bytes, note)) {
+                const strata::platform::LockResult lr =
+                    strata::platform::lock_resident((uint8_t*) base + registered_bytes, capacity - registered_bytes);
+                locked_bytes = lr.locked_bytes;
+                note = lr.note + "; " + note;
+            }
+#else
             const strata::platform::LockResult lr =
                 strata::platform::lock_resident((uint8_t*) base + registered_bytes, capacity - registered_bytes);
             locked_bytes = lr.locked_bytes;
             note = lr.note + "; " + note;
+#endif
         }
     }
     ready.store(INT_MAX, std::memory_order_release);   // every slice done (or given up on)
@@ -1334,7 +1654,14 @@ PinnedArena::~PinnedArena() {
         return;
     }
     if (base) {
-        if (locked_bytes) strata::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
+        if (locked_bytes) {
+#ifdef _WIN32
+            if (!unlock_hybrid_locked_ranges(base))
+                strata::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
+#else
+            strata::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
+#endif
+        }
         if (slice_bytes) {
             for (uint64_t off : slice_starts) pin_unregister((uint8_t*) base + off);
         } else {
