@@ -425,6 +425,11 @@ struct GpuPlanSink {
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
     float* hit_out_dev = nullptr;   ///< device address of this group's hit_out buffer on the primary GPU (P2P peer scatter)
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
+    const uint8_t* q8_host = nullptr;   ///< STRATA_PEER_Q8_SHARE=1: portable mapped Q8_1 activation rows for this group
+    uint64_t q8_layer_mask = 0;         ///< bit l set iff layer l published q8_host before doorbell
+    const float* w_host = nullptr;      ///< STRATA_PEER_REDUCE=1|2: portable mapped router weights for this group
+    float* peer_sum_host = nullptr;     ///< STRATA_PEER_REDUCE=1|2: portable mapped per-token weighted peer sums
+    int peer_reduce_mode = 0;           ///< 0 = off, 1 = FP32, 2 = BF16
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with

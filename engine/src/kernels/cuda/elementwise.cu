@@ -237,7 +237,8 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
 __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
                                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
-                                             const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0) {
+                                             const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0,
+                                             const int32_t* __restrict__ peer_packed = nullptr) {
     const int row = blockIdx.x;
     __shared__ int hit;
     if (threadIdx.x == 0) {
@@ -246,7 +247,8 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
             __threadfence_system();
         }
         int h = 0;
-        const int c = *count;
+        int c = *count;
+        if (peer_packed != nullptr) c += (*peer_packed >> 16) & 0xffff;
         for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
         hit = h;
     }
@@ -267,6 +269,59 @@ __global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst,
     float4* d = dst + (int64_t) rows[r] * w4;
     for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
 }
+__device__ __forceinline__ float peer_bf16_to_f32(uint16_t b) {
+    return __uint_as_float((uint32_t) b << 16);
+}
+template <bool BF16>
+__global__ void __launch_bounds__(256) add_peer_sum_from_mapped_kernel(float* __restrict__ bo,
+                                                                       const void* __restrict__ peer_sum,
+                                                                       const int32_t* __restrict__ peer_packed,
+                                                                       int64_t n_embd) {
+    const int tk = (int) blockIdx.x;
+    const uint32_t mask = (uint32_t) (*peer_packed) & 0xffffu;
+    if (((mask >> tk) & 1u) == 0u) return;
+    if constexpr (!BF16) {
+        const int64_t w4 = n_embd >> 2;
+        float4* d = ((float4*) bo) + (int64_t) tk * w4;
+        const volatile float4* s = ((const volatile float4*) peer_sum) + (int64_t) tk * w4;
+        for (int64_t i = (int64_t) threadIdx.x; i < w4; i += 256) {
+            const float4 a = d[i];
+            const float4 b = const_cast<const float4*>(s)[i];
+            d[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        }
+    } else {
+        const int64_t w8 = n_embd >> 3;
+        float4* d = ((float4*) bo) + (int64_t) tk * (w8 * 2);
+        const volatile uint4* s = ((const volatile uint4*) peer_sum) + (int64_t) tk * w8;
+        for (int64_t i = (int64_t) threadIdx.x; i < w8; i += 256) {
+            const uint4 p = const_cast<const uint4*>(s)[i];
+            const float4 a0 = d[i * 2];
+            const float4 a1 = d[i * 2 + 1];
+            d[i * 2] = make_float4(a0.x + peer_bf16_to_f32((uint16_t) (p.x & 0xffffu)),
+                                   a0.y + peer_bf16_to_f32((uint16_t) (p.x >> 16)),
+                                   a0.z + peer_bf16_to_f32((uint16_t) (p.y & 0xffffu)),
+                                   a0.w + peer_bf16_to_f32((uint16_t) (p.y >> 16)));
+            d[i * 2 + 1] = make_float4(a1.x + peer_bf16_to_f32((uint16_t) (p.z & 0xffffu)),
+                                       a1.y + peer_bf16_to_f32((uint16_t) (p.z >> 16)),
+                                       a1.z + peer_bf16_to_f32((uint16_t) (p.w & 0xffffu)),
+                                       a1.w + peer_bf16_to_f32((uint16_t) (p.w >> 16)));
+        }
+    }
+}
+__device__ __forceinline__ void copy_q8_bytes_device(const void* q8_src, void* q8_out, int q8_bytes) {
+    if (q8_src == nullptr || q8_out == nullptr || q8_bytes <= 0) return;
+    if ((q8_bytes & 15) == 0 && ((uintptr_t) q8_src & 15) == 0 && ((uintptr_t) q8_out & 15) == 0) {
+        const int n4 = q8_bytes >> 4;
+        const uint4* s4 = (const uint4*) q8_src;
+        uint4* d4 = (uint4*) q8_out;
+        for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) d4[i] = s4[i];
+    } else {
+        const int n1 = q8_bytes >> 2;
+        const uint32_t* s1 = (const uint32_t*) q8_src;
+        uint32_t* d1 = (uint32_t*) q8_out;
+        for (int i = (int) threadIdx.x; i < n1; i += (int) blockDim.x) d1[i] = s1[i];
+    }
+}
 }  // namespace
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream) {
     if (n <= 0) return;
@@ -277,24 +332,40 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4);
 }
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
-                           const int32_t* count, void* stream) {
+                           const int32_t* count, void* stream, const int32_t* peer_packed) {
     if (rows <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
         std::fprintf(stderr, "copy_rows_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src,
-                                                                                  width / 4, hit_rows, count);
+                                                                                  width / 4, hit_rows, count, nullptr, 0u,
+                                                                                  peer_packed);
 }
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
-                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
+                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream,
+                                 const int32_t* peer_packed) {
     if (rows <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
         std::fprintf(stderr, "copy_rows_from_mapped_after: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
-        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
+        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value,
+        peer_packed);
+}
+void add_peer_sum_from_mapped(float* bo, const void* peer_sum, const int32_t* peer_packed, int64_t n_tok,
+                              int64_t n_embd, bool bf16, void* stream) {
+    if (n_tok <= 0 || n_embd <= 0 || peer_sum == nullptr || peer_packed == nullptr) return;
+    if ((n_embd & 7) != 0 || ((uintptr_t) bo & 15) != 0 || ((uintptr_t) peer_sum & 15) != 0) {
+        std::fprintf(stderr, "add_peer_sum_from_mapped: n_embd must be a multiple of 8 and pointers 16-byte aligned\n");
+        std::exit(1);
+    }
+    if (bf16)
+        add_peer_sum_from_mapped_kernel<true><<<(unsigned) n_tok, 256, 0, (cudaStream_t) stream>>>(bo, peer_sum, peer_packed, n_embd);
+    else
+        add_peer_sum_from_mapped_kernel<false><<<(unsigned) n_tok, 256, 0, (cudaStream_t) stream>>>(bo, peer_sum, peer_packed, n_embd);
+    check_launch("add_peer_sum_from_mapped");
 }
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -310,8 +381,9 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
 
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
-                                        float* w_out, uint32_t* seq) {
+                                        float* w_out, uint32_t* seq, const void* q8_src, void* q8_out, int q8_bytes) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    copy_q8_bytes_device(q8_src, q8_out, q8_bytes);
     if ((int) threadIdx.x < k) {
         ids_out[threadIdx.x] = ids[threadIdx.x];
         if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
@@ -328,11 +400,14 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
 
 __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                             const int32_t* __restrict__ d_res, int n_expert, int n, int k,
-                                            float* x_out, int32_t* ids_out, uint32_t* seq, uint32_t store_val) {
+                                            float* x_out, int32_t* ids_out, uint32_t* seq, uint32_t store_val,
+                                            const float* __restrict__ w, float* w_out,
+                                            const void* q8_src, void* q8_out, int q8_bytes) {
     int any_miss = 0;
     for (int i = (int) threadIdx.x; i < k; i += (int) blockDim.x) {
         const int32_t id = ids[i];
         ids_out[i] = id;
+        if (w_out != nullptr && w != nullptr) w_out[i] = w[i];
         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
@@ -344,6 +419,7 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
         } else {
             for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) x_out[i] = x[i];
         }
+        copy_q8_bytes_device(q8_src, q8_out, q8_bytes);
         __threadfence_system();
     } else if ((int) threadIdx.x < k) {
         __threadfence_system();
@@ -365,7 +441,8 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
 // capture) instead of read-modify-written over PCIe - one store, no read of host memory from the GPU.
 __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                               const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
-                                              float* w_out, uint32_t* seq, uint32_t value) {
+                                              float* w_out, uint32_t* seq, uint32_t value,
+                                              const void* q8_src, void* q8_out, int q8_bytes) {
     if ((n & 3) == 0 && ((uintptr_t) x & 15) == 0 && ((uintptr_t) x_out & 15) == 0) {
         const int n4 = n >> 2;
         const float4* x4 = (const float4*) x;
@@ -374,6 +451,7 @@ __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const
     } else {
         for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) x_out[i] = x[i];
     }
+    copy_q8_bytes_device(q8_src, q8_out, q8_bytes);
     for (int i = (int) threadIdx.x; i < k; i += (int) blockDim.x) { ids_out[i] = ids[i]; w_out[i] = w[i]; }
     __threadfence_system();
     __syncthreads();
@@ -386,34 +464,41 @@ __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const
 
 void doorbell_publish_value(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k,
                             float* x_out, int32_t* ids_out, float* weights_out, uint32_t* d_seq, uint32_t value,
-                            void* stream) {
+                            void* stream, const void* q8_src, void* q8_out, int64_t q8_bytes) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish: k too large\n"); std::exit(1); }
     doorbell_publish_value_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(x, ids, weights, (int) n, (int) k, x_out,
-                                                                        ids_out, weights_out, d_seq, value);
+                                                                        ids_out, weights_out, d_seq, value,
+                                                                        q8_src, q8_out, (int) q8_bytes);
 }
 
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
-                      int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream) {
+                      int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream,
+                      const void* q8_src, void* q8_out, int64_t q8_bytes) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish: k too large\n"); std::exit(1); }
     doorbell_publish_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, weights, (int) n, (int) k, x_out, ids_out,
-                                                                    weights_out, d_seq);
+                                                                    weights_out, d_seq, q8_src, q8_out, (int) q8_bytes);
     check_launch("doorbell_publish");
 }
 
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
-                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
+                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream,
+                          const float* weights, float* weights_out,
+                          const void* q8_src, void* q8_out, int64_t q8_bytes) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish_res: k too large\n"); std::exit(1); }
     doorbell_publish_res_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
-                                                                      x_out, ids_out, d_seq, 0u);
+                                                                      x_out, ids_out, d_seq, 0u, weights, weights_out,
+                                                                      q8_src, q8_out, (int) q8_bytes);
     check_launch("doorbell_publish_res");
 }
 
 void doorbell_publish_res_value(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n,
                                 int64_t k, float* x_out, int32_t* ids_out, uint32_t* d_seq, uint32_t value,
-                                void* stream) {
+                                void* stream, const float* weights, float* weights_out,
+                                const void* q8_src, void* q8_out, int64_t q8_bytes) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish_res_value: k too large\n"); std::exit(1); }
     doorbell_publish_res_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
-                                                                      x_out, ids_out, d_seq, value);
+                                                                      x_out, ids_out, d_seq, value, weights, weights_out,
+                                                                      q8_src, q8_out, (int) q8_bytes);
     check_launch("doorbell_publish_res_value");
 }
 

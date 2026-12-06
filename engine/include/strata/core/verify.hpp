@@ -351,12 +351,12 @@ public:
     /// (its graphs are captured there).
     void set_always_publish(bool on) {
         always_publish_ = on;
-        if (on) { device_plan_ = false; device_hits_ = false; }
+        if (on) { device_plan_ = false; device_hits_ = false; dev_hits_async_ = false; }
     }
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
     /// which never ask the host.  The pointer must outlive the verifier's windows.
     bool set_adapt_gate(AdaptGate* g) {
-        if (g != nullptr && (device_plan_ || device_hits_)) return false;
+        if (g != nullptr && (device_plan_ || device_hits_ || dev_hits_async_)) return false;
         adapt_gate_ = g;
         return true;
     }
@@ -605,6 +605,11 @@ private:
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
+    bool dev_hits_async_ = false;         ///< STRATA_VERIFY_DEV_HITS_ASYNC: on-device VRAM hit plan + async PCIe waitB (eliminates waitA)
+    bool peer_q8_share_ = false;          ///< STRATA_PEER_Q8_SHARE: publish primary Q8_1 activations for peer GPU
+    int peer_reduce_mode_ = 0;            ///< STRATA_PEER_REDUCE: 0=off, 1=FP32 per-token sum, 2=BF16 per-token sum
+    uint64_t q8_pub_mask_[strata::kernels::kVerifyLongT + 1] = {};
+    bool peer_red_used_[strata::kernels::kVerifyLongT + 1] = {};
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
     bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
@@ -771,6 +776,8 @@ private:
     std::function<bool(cudaStream_t, std::string&)> pre_launch_;   // set_pre_launch
     int groups_[strata::kernels::kVerifyLongT + 1] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
+    uint8_t* h_q8_ = nullptr;    uint8_t* m_q8_ = nullptr;      // STRATA_PEER_Q8_SHARE: T * (n_embd / 32) * 36
+    float* h_peer_sum_ = nullptr; float* m_peer_sum_ = nullptr; // STRATA_PEER_REDUCE: T * n_embd (FP32 or BF16 wire)
 
     // device
     void* arena_ = nullptr;
@@ -790,6 +797,7 @@ private:
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
+    int32_t* plan_hits_ = nullptr;                                // STRATA_VERIFY_DEV_HITS_ASYNC: device-built VRAM hit plan
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses
     static constexpr int64_t kStagingBlobs = 16;
     static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (of <= 16)

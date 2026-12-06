@@ -220,6 +220,7 @@ void PeerExperts::close() {
     launched_layer_ = -1;
     last_x_host_ = nullptr; last_x_dev_ = 0;
     last_out_host_ = nullptr; last_out_dev_ = 0;
+    last_q8_host_ = nullptr; last_q8_dev_ = 0;
     stream_ = refill_ = nullptr;
     refill_ev_ = nullptr;
     device_ = -1;
@@ -382,8 +383,8 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
                 }
             }
             chain_ready_ = true;
-            std::fprintf(stderr, "strata: peer GPU %d: P1 pre-enqueued doorbell chain enabled (STRATA_PEER_CHAIN=%d, %lld layers)\n",
-                         device_, cm, (long long) n_layers_);
+            std::fprintf(stderr, "strata: peer GPU %d: P1 pre-enqueued doorbell chain enabled (STRATA_PEER_CHAIN=%d, %lld layers, q8_share=%d, reduce=%d)\n",
+                         device_, cm, (long long) n_layers_, (int) q8_share_env(), reduce_mode_env());
         }
     }
     return true;
@@ -391,6 +392,21 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
 
 int PeerExperts::chain_mode_env() {
     static const int v = [] { const char* e = std::getenv("STRATA_PEER_CHAIN"); return e != nullptr ? std::atoi(e) : 0; }();
+    return v;
+}
+
+bool PeerExperts::q8_share_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PEER_Q8_SHARE"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
+
+int PeerExperts::reduce_mode_env() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_PEER_REDUCE");
+        if (e == nullptr || e[0] == '\0') return 0;
+        const int x = std::atoi(e);
+        return (x == 1 || x == 2) ? x : 0;
+    }();
     return v;
 }
 
@@ -403,25 +419,32 @@ bool PeerExperts::begin_window(std::string& err) {
         const int g = e != nullptr ? std::atoi(e) : 12;
         return (int64_t) (g > 0 ? g : 12);
     }();
+    const bool q8_share = q8_share_env();
+    const int red_mode = reduce_mode_env();
     auto enqueue_all = [&](cudaStream_t s) {
         Meta* dm = (Meta*) d_meta_;
         const Meta* hm_ring = (const Meta*) d_h_meta_ring_;
         const int64_t gg = std::min<int64_t>(grid_groups, CAP);
         for (int64_t l = 0; l < n_layers_; ++l) {
             const auto& f = lay.fmt[(size_t) l];
+            const bool layer_q8_share = q8_share && lay.native && !f.had_gu;
             auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
             if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
             if (prof_on_) strata::kernels::peer_stamp(d_prof_, (int) (l * 5 + 0), s);
-            strata::kernels::peer_wait_plan(d_h_doorbell_ + l, d_h_gen_, d_h_abort_, d_h_err_, hm_ring + l, dm, s);
+            strata::kernels::peer_wait_plan(d_h_doorbell_ + l, d_h_gen_, d_h_abort_, d_h_err_, hm_ring + l, dm, s,
+                                            layer_q8_share ? (void*) d_q8_ : nullptr, layer_q8_share ? H : 0);
             if (prof_on_) strata::kernels::peer_stamp(d_prof_, (int) (l * 5 + 1), s);
-            strata::kernels::peer_quant_q8_1(dm, H, d_q8_, s);
+            if (!layer_q8_share) strata::kernels::peer_quant_q8_1(dm, H, d_q8_, s);
             if (prof_on_) strata::kernels::peer_stamp(d_prof_, (int) (l * 5 + 2), s);
             // Pass CAP as cap_groups so non-striding paths (v2/v2k/AMD/LDS) stay guarded off; expdec uses gy (gg) for rows_per_block.
             const bool direct_done = strata::kernels::peer_expert_grouped_chain(
-                L, dm, CAP, CAP, d_q8_, d_scratch_, d_out_, d_done_cnt_, d_h_done_ + l, s, gg);
+                L, dm, CAP, CAP, d_q8_, d_scratch_, d_out_, red_mode > 0 ? nullptr : d_done_cnt_, d_h_done_ + l, s, gg);
             if (prof_on_) strata::kernels::peer_stamp(d_prof_, (int) (l * 5 + 3), s);
             if (!direct_done) {
-                strata::kernels::peer_scatter_done(d_out_, dm, H, d_done_cnt_, d_h_done_ + l, s);
+                if (red_mode > 0)
+                    strata::kernels::peer_reduce_done(d_out_, dm, H, d_done_cnt_, d_h_done_ + l, red_mode == 2, s);
+                else
+                    strata::kernels::peer_scatter_done(d_out_, dm, H, d_done_cnt_, d_h_done_ + l, s);
             }
             if (prof_on_) strata::kernels::peer_stamp(d_prof_, (int) (l * 5 + 4), s);
         }
@@ -517,7 +540,8 @@ bool PeerExperts::direct_mode() {
 }
 
 bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
-                         const int32_t* kind, std::string& err, float* out) {
+                         const int32_t* kind, std::string& err, float* out, const uint8_t* q8, const float* w,
+                         int reduce_mode) {
     const bool direct = direct_mode() && out != nullptr;
     struct Timer {
         double& acc;
@@ -541,6 +565,8 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
             sm.count[1] = 0;
             sm.count[2] = 0;
             sm.start[0] = 0;
+            sm.q8_ptr = 0;
+            sm.reduce_mode = 0u;
             std::atomic_thread_fence(std::memory_order_release);
             ((volatile uint32_t*) h_doorbell_)[chain_next_layer_] = win_gen_;
             ++chain_next_layer_;
@@ -548,6 +574,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         Meta& m = ring[layer];
         int groups = 0, rows = 0;
         uint32_t tok_mask = 0u;
+        const bool use_reduce = reduce_mode > 0 && w != nullptr;
         for (int64_t i = 0; i < n; ++i) {
             if (kind[i] != 2) continue;
             bool seen = false;
@@ -564,6 +591,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
                     m.dst[rows] = rows;
                     m.tok[rows] = tk;
                     m.out_row[rows] = (int32_t) j;
+                    if (use_reduce) m.out_w[rows] = w[j];
                     if (tk >= 0 && tk < 32) tok_mask |= (1u << (uint32_t) tk);
                     ++rows;
                 }
@@ -577,14 +605,16 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
             m.count[2] = 0;
             m.x_ptr = 0;
             m.out_ptr = 0;
+            m.q8_ptr = 0;
             m.tok_mask = 0u;
+            m.reduce_mode = 0u;
             std::atomic_thread_fence(std::memory_order_release);
             ((volatile uint32_t*) h_doorbell_)[layer] = win_gen_;
             chain_next_layer_ = layer + 1;
             return true;
         }
         if (out == nullptr) { err = "peer experts: chain requires mapped host out buffer"; return false; }
-        uint64_t x_dev = 0, out_dev = 0;
+        uint64_t x_dev = 0, out_dev = 0, q8_dev = 0;
         if (x == last_x_host_ && last_x_dev_ != 0) {
             x_dev = last_x_dev_;
         } else {
@@ -605,13 +635,27 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
             last_out_dev_ = (uint64_t) (uintptr_t) dp;
             out_dev = last_out_dev_;
         }
+        if (q8 != nullptr) {
+            if (q8 == last_q8_host_ && last_q8_dev_ != 0) {
+                q8_dev = last_q8_dev_;
+            } else {
+                On on(device_);
+                void* dp = nullptr;
+                if (!ck(cudaHostGetDevicePointer(&dp, const_cast<uint8_t*>(q8), 0), "chain map q8", err)) return false;
+                last_q8_host_ = q8;
+                last_q8_dev_ = (uint64_t) (uintptr_t) dp;
+                q8_dev = last_q8_dev_;
+            }
+        }
         m.start[groups] = rows;
         m.count[0] = groups;
         m.count[1] = rows;
         m.count[2] = (int32_t) n_tok;
         m.x_ptr = x_dev;
         m.out_ptr = out_dev;
+        m.q8_ptr = q8_dev;
         m.tok_mask = tok_mask;
+        m.reduce_mode = use_reduce ? (uint32_t) reduce_mode : 0u;
         entries_ += rows;
         launched_rows_ = rows;
         launched_layer_ = layer;

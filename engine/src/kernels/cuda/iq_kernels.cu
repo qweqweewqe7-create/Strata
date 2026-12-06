@@ -5944,14 +5944,20 @@ __device__ __forceinline__ void peer_spin_pause() {
 #endif
 }
 
-__global__ void __launch_bounds__(32) peer_wait_plan_kernel(const volatile uint32_t* h_doorbell,
-                                                            const volatile uint32_t* h_gen,
-                                                            const volatile uint32_t* h_abort,
-                                                            uint32_t* h_err,
-                                                            const PeerChainMeta* h_meta,
-                                                            PeerChainMeta* __restrict__ d_meta) {
+__global__ void __launch_bounds__(256) peer_wait_plan_kernel(const volatile uint32_t* h_doorbell,
+                                                             const volatile uint32_t* h_gen,
+                                                             const volatile uint32_t* h_abort,
+                                                             uint32_t* h_err,
+                                                             const PeerChainMeta* h_meta,
+                                                             PeerChainMeta* __restrict__ d_meta,
+                                                             void* __restrict__ d_q8,
+                                                             long long n_embd) {
     __shared__ int s_ng;
     __shared__ int s_nr;
+    __shared__ int s_nt;
+    __shared__ uint64_t s_q8_ptr;
+    __shared__ uint32_t s_tm;
+    __shared__ uint32_t s_rm;
     const int tid = (int) threadIdx.x;
     if (tid == 0) {
         const uint32_t want = *h_gen;
@@ -5976,6 +5982,10 @@ __global__ void __launch_bounds__(32) peer_wait_plan_kernel(const volatile uint3
         if (aborted) {
             s_ng = 0;
             s_nr = 0;
+            s_nt = 0;
+            s_q8_ptr = 0ull;
+            s_tm = 0u;
+            s_rm = 0u;
             d_meta->count[0] = 0;
             d_meta->count[1] = 0;
             d_meta->count[2] = 0;
@@ -5983,7 +5993,9 @@ __global__ void __launch_bounds__(32) peer_wait_plan_kernel(const volatile uint3
             d_meta->start[0] = 0;
             d_meta->x_ptr = 0;
             d_meta->out_ptr = 0;
+            d_meta->q8_ptr = 0;
             d_meta->tok_mask = 0u;
+            d_meta->reduce_mode = 0u;
         } else {
             __threadfence_system();
             const volatile int32_t* hc = (const volatile int32_t*) h_meta->count;
@@ -5997,16 +6009,24 @@ __global__ void __launch_bounds__(32) peer_wait_plan_kernel(const volatile uint3
             if (nt < 0) nt = 0;
             const uint64_t xp = *(const volatile uint64_t*) &h_meta->x_ptr;
             const uint64_t op = *(const volatile uint64_t*) &h_meta->out_ptr;
+            const uint64_t qp = *(const volatile uint64_t*) &h_meta->q8_ptr;
             const uint32_t tm = *(const volatile uint32_t*) &h_meta->tok_mask;
+            const uint32_t rm = *(const volatile uint32_t*) &h_meta->reduce_mode;
             s_ng = ng;
             s_nr = nr;
+            s_nt = nt;
+            s_q8_ptr = qp;
+            s_tm = tm;
+            s_rm = rm;
             d_meta->count[0] = ng;
             d_meta->count[1] = nr;
             d_meta->count[2] = nt;
             d_meta->count[3] = (int32_t) want;
             d_meta->x_ptr = xp;
             d_meta->out_ptr = op;
+            d_meta->q8_ptr = qp;
             d_meta->tok_mask = tm;
+            d_meta->reduce_mode = rm;
             if (ng == 0) d_meta->start[0] = 0;
         }
     }
@@ -6014,24 +6034,53 @@ __global__ void __launch_bounds__(32) peer_wait_plan_kernel(const volatile uint3
     const int ng = s_ng;
     const int nr = s_nr;
     if (ng > 0) {
-        // Single 32-thread wave already executed __threadfence_system() on tid == 0 above.
         const volatile unsigned long long* h_ptr = (const volatile unsigned long long*) h_meta->ptr;
         const volatile int32_t* h_start = (const volatile int32_t*) h_meta->start;
         const volatile int32_t* h_tok = (const volatile int32_t*) h_meta->tok;
         const volatile int32_t* h_out = (const volatile int32_t*) h_meta->out_row;
-        for (int i = tid; i < ng; i += 32) d_meta->ptr[i] = h_ptr[i];
-        for (int i = tid; i <= ng; i += 32) d_meta->start[i] = h_start[i];
-        for (int i = tid; i < nr; i += 32) {
+        const volatile float* h_w = (const volatile float*) h_meta->out_w;
+        const int bdim = (int) blockDim.x;
+        for (int i = tid; i < ng; i += bdim) d_meta->ptr[i] = h_ptr[i];
+        for (int i = tid; i <= ng; i += bdim) d_meta->start[i] = h_start[i];
+        const bool copy_w = s_rm != 0u;
+        for (int i = tid; i < nr; i += bdim) {
             d_meta->dst[i] = i;
             d_meta->tok[i] = h_tok[i];
             d_meta->out_row[i] = h_out[i];
+            if (copy_w) d_meta->out_w[i] = h_w[i];
+        }
+        // STRATA_PEER_Q8_SHARE=1: pull active tokens' pre-quantized Q8_1 rows (3.55x smaller than FP32)
+        // directly into d_q8, eliminating peer FP32 reads + peer_quant_q8_1 launch.
+        if (s_q8_ptr != 0ull && d_q8 != nullptr && n_embd > 0 && s_nt > 0) {
+            const long long row_bytes = (n_embd >> 5) * 36ll;
+            if ((row_bytes & 15ll) == 0ll && (s_q8_ptr & 15ull) == 0ull && ((uintptr_t) d_q8 & 15ull) == 0ull) {
+                const int row_u4 = (int) (row_bytes >> 4);
+                const uint4* src4 = (const uint4*) (uintptr_t) s_q8_ptr;
+                uint4* dst4 = (uint4*) d_q8;
+                for (int tk = 0; tk < s_nt; ++tk) {
+                    if (s_tm != 0u && tk < 32 && ((s_tm >> tk) & 1u) == 0u) continue;
+                    const uint4* sr = src4 + (size_t) tk * (size_t) row_u4;
+                    uint4* dr = dst4 + (size_t) tk * (size_t) row_u4;
+                    for (int i = tid; i < row_u4; i += bdim) dr[i] = sr[i];
+                }
+            } else {
+                const int row_u1 = (int) (row_bytes >> 2);
+                const uint32_t* src1 = (const uint32_t*) (uintptr_t) s_q8_ptr;
+                uint32_t* dst1 = (uint32_t*) d_q8;
+                for (int tk = 0; tk < s_nt; ++tk) {
+                    if (s_tm != 0u && tk < 32 && ((s_tm >> tk) & 1u) == 0u) continue;
+                    const uint32_t* sr = src1 + (size_t) tk * (size_t) row_u1;
+                    uint32_t* dr = dst1 + (size_t) tk * (size_t) row_u1;
+                    for (int i = tid; i < row_u1; i += bdim) dr[i] = sr[i];
+                }
+            }
         }
     }
 }
 
 __global__ void __launch_bounds__(256) peer_quant_q8_1_kernel(const PeerChainMeta* __restrict__ d_meta,
                                                               long long n_embd, block_q8_1* __restrict__ y) {
-    if (d_meta->count[0] <= 0) return;
+    if (d_meta->count[0] <= 0 || d_meta->q8_ptr != 0ull) return;
     const int nt = d_meta->count[2];
     if (nt <= 0 || n_embd <= 0) return;
     const uint32_t tok_mask = d_meta->tok_mask;
@@ -6102,11 +6151,113 @@ __global__ void __launch_bounds__(256) peer_scatter_done_kernel(const float* __r
         }
     }
 }
+__device__ __forceinline__ uint16_t peer_f32_to_bf16_rne(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return (uint16_t) (u >> 16);
+}
+
+template <bool BF16>
+__global__ void __launch_bounds__(256) peer_reduce_done_kernel(const float* __restrict__ d_out,
+                                                               const PeerChainMeta* __restrict__ d_meta,
+                                                               long long n_embd, uint32_t* d_done_cnt,
+                                                               uint32_t* h_done) {
+    const int nr = d_meta->count[1];
+    if (nr <= 0) return;
+    const int nt = d_meta->count[2];
+    const uint32_t want = (uint32_t) d_meta->count[3];
+    const uint32_t tm = d_meta->tok_mask;
+    const long long w4 = n_embd >> 2;
+    const float4* src_base = (const float4*) d_out;
+    __shared__ int s_rows[32];
+    __shared__ float s_w[32];
+    __shared__ int s_cnt;
+    bool wrote_any = false;
+    for (int tk = (int) blockIdx.x; tk < nt; tk += (int) gridDim.x) {
+        if (tm != 0u && tk < 32 && ((tm >> tk) & 1u) == 0u) continue;
+        if (threadIdx.x == 0) {
+            int cnt = 0;
+            for (int r = 0; r < nr && cnt < 32; ++r) {
+                if (d_meta->tok[r] == tk) {
+                    s_rows[cnt] = r;
+                    s_w[cnt] = d_meta->out_w[r];
+                    ++cnt;
+                }
+            }
+            s_cnt = cnt;
+        }
+        __syncthreads();
+        const int cnt = s_cnt;
+        if (cnt > 0) {
+            wrote_any = true;
+            if constexpr (!BF16) {
+                float4* dst_row = ((float4*) (uintptr_t) d_meta->out_ptr) + (size_t) tk * (size_t) w4;
+                for (long long c = (long long) threadIdx.x; c < w4; c += 256) {
+                    const float w0 = s_w[0];
+                    const float4 v0 = src_base[(size_t) s_rows[0] * (size_t) w4 + (size_t) c];
+                    float ax = w0 * v0.x, ay = w0 * v0.y, az = w0 * v0.z, aw = w0 * v0.w;
+                    for (int j = 1; j < cnt; ++j) {
+                        const float wj = s_w[j];
+                        const float4 vj = src_base[(size_t) s_rows[j] * (size_t) w4 + (size_t) c];
+                        ax += wj * vj.x; ay += wj * vj.y; az += wj * vj.z; aw += wj * vj.w;
+                    }
+                    dst_row[c] = make_float4(ax, ay, az, aw);
+                }
+            } else {
+                const long long w8 = n_embd >> 3;
+                uint4* dst_row = ((uint4*) (uintptr_t) d_meta->out_ptr) + (size_t) tk * (size_t) w8;
+                for (long long c = (long long) threadIdx.x; c < w8; c += 256) {
+                    const float w0 = s_w[0];
+                    const size_t base0 = (size_t) s_rows[0] * (size_t) w4 + (size_t) (c * 2);
+                    const float4 a0 = src_base[base0];
+                    const float4 a1 = src_base[base0 + 1];
+                    float x0 = w0 * a0.x, x1 = w0 * a0.y, x2 = w0 * a0.z, x3 = w0 * a0.w;
+                    float x4 = w0 * a1.x, x5 = w0 * a1.y, x6 = w0 * a1.z, x7 = w0 * a1.w;
+                    for (int j = 1; j < cnt; ++j) {
+                        const float wj = s_w[j];
+                        const size_t basej = (size_t) s_rows[j] * (size_t) w4 + (size_t) (c * 2);
+                        const float4 b0 = src_base[basej];
+                        const float4 b1 = src_base[basej + 1];
+                        x0 += wj * b0.x; x1 += wj * b0.y; x2 += wj * b0.z; x3 += wj * b0.w;
+                        x4 += wj * b1.x; x5 += wj * b1.y; x6 += wj * b1.z; x7 += wj * b1.w;
+                    }
+                    const uint32_t p0 = (uint32_t) peer_f32_to_bf16_rne(x0) | ((uint32_t) peer_f32_to_bf16_rne(x1) << 16);
+                    const uint32_t p1 = (uint32_t) peer_f32_to_bf16_rne(x2) | ((uint32_t) peer_f32_to_bf16_rne(x3) << 16);
+                    const uint32_t p2 = (uint32_t) peer_f32_to_bf16_rne(x4) | ((uint32_t) peer_f32_to_bf16_rne(x5) << 16);
+                    const uint32_t p3 = (uint32_t) peer_f32_to_bf16_rne(x6) | ((uint32_t) peer_f32_to_bf16_rne(x7) << 16);
+                    dst_row[c] = make_uint4(p0, p1, p2, p3);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (wrote_any) __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (gridDim.x == 1u) {
+            *(volatile uint32_t*) h_done = want;
+            __threadfence_system();
+        } else {
+            const uint32_t prev = atomicAdd(d_done_cnt, 1u);
+            if (prev == gridDim.x - 1u) {
+                *(volatile uint32_t*) d_done_cnt = 0u;
+                __threadfence_system();
+                *(volatile uint32_t*) h_done = want;
+                __threadfence_system();
+            }
+        }
+    }
+}
 }  // namespace
 
 void peer_wait_plan(const uint32_t* h_doorbell, const uint32_t* h_gen, const uint32_t* h_abort, uint32_t* h_err,
-                    const PeerChainMeta* h_meta, PeerChainMeta* d_meta, void* stream) {
-    peer_wait_plan_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(h_doorbell, h_gen, h_abort, h_err, h_meta, d_meta);
+                    const PeerChainMeta* h_meta, PeerChainMeta* d_meta, void* stream,
+                    void* d_q8, int64_t n_embd) {
+    const unsigned threads = (d_q8 != nullptr && n_embd > 0) ? 256u : 32u;
+    peer_wait_plan_kernel<<<1, threads, 0, (cudaStream_t) stream>>>(h_doorbell, h_gen, h_abort, h_err, h_meta, d_meta,
+                                                                    d_q8, (long long) n_embd);
     check("peer_wait_plan");
 }
 
@@ -6123,6 +6274,19 @@ void peer_scatter_done(const float* d_out, const PeerChainMeta* d_meta, int64_t 
     }();
     peer_scatter_done_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(d_out, d_meta, (long long) n_embd, d_done_cnt, h_done);
     check("peer_scatter_done");
+}
+
+void peer_reduce_done(const float* d_out, const PeerChainMeta* d_meta, int64_t n_embd, uint32_t* d_done_cnt,
+                      uint32_t* h_done, bool bf16, void* stream) {
+    static const unsigned blocks = [] {
+        const int v = env_int_or("STRATA_PEER_REDUCE_BLOCKS", 4);
+        return (unsigned) (v >= 1 && v <= 16 ? v : 4);
+    }();
+    if (bf16)
+        peer_reduce_done_kernel<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(d_out, d_meta, (long long) n_embd, d_done_cnt, h_done);
+    else
+        peer_reduce_done_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(d_out, d_meta, (long long) n_embd, d_done_cnt, h_done);
+    check("peer_reduce_done");
 }
 
 namespace {
@@ -7864,8 +8028,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 bool peer_expert_grouped_chain(const NativeExpertLayout& L, const PeerChainMeta* d_meta, int64_t cap_groups,
                                int64_t cap_entries, const void* x_q8_1, void* scratch, float* d_out,
                                uint32_t* d_done_cnt, uint32_t* h_done, void* stream, int64_t grid_groups) {
-    const bool direct_down = peer_direct_down_on() && !g_grouped_v1 && !g_old_kernels && expdec_mode() &&
-                             expdec_down_ok(L) && L.had_block == 0 && !nib_layout(L);
+    const bool direct_down = d_done_cnt != nullptr && peer_direct_down_on() && !g_grouped_v1 && !g_old_kernels &&
+                             expdec_mode() && expdec_down_ok(L) && L.had_block == 0 && !nib_layout(L);
     if (!direct_down) {
         native_expert_grouped(L, d_meta->ptr, d_meta->start, d_meta->count, d_meta->dst, d_meta->tok, cap_groups,
                               cap_entries, x_q8_1, scratch, d_out, stream, grid_groups);

@@ -204,14 +204,17 @@ struct PeerChainMeta {
     int32_t tok[kCap];
     int32_t count[4];      // [0]=groups, [1]=entries, [2]=n_tok, [3]=want_gen (written by GPU)
     int32_t out_row[kCap];
+    float out_w[kCap];     // router weight per compact row (for STRATA_PEER_REDUCE=1|2)
     uint64_t x_ptr;        // device-accessible mapped pointer to x (n_tok x n_embd floats)
-    uint64_t out_ptr;      // device-accessible mapped pointer to out (entries x n_embd floats)
+    uint64_t out_ptr;      // device-accessible mapped pointer to out (entries x n_embd floats, or n_tok x n_embd sum)
+    uint64_t q8_ptr;       // device-accessible mapped pointer to pre-quantized Q8_1 (n_tok x (n_embd/32) x 36 B), 0 = none
     uint32_t tok_mask;     // bit t set iff token t has >= 1 peer entry
-    uint32_t pad_;
+    uint32_t reduce_mode;  // 0 = raw scatter, 1 = FP32 per-token weighted sum, 2 = BF16 per-token weighted sum
 };
 
 void peer_wait_plan(const uint32_t* h_doorbell, const uint32_t* h_gen, const uint32_t* h_abort, uint32_t* h_err,
-                    const PeerChainMeta* h_meta, PeerChainMeta* d_meta, void* stream);
+                    const PeerChainMeta* h_meta, PeerChainMeta* d_meta, void* stream,
+                    void* d_q8 = nullptr, int64_t n_embd = 0);
 void peer_quant_q8_1(const PeerChainMeta* d_meta, int64_t n_embd, void* d_q8, void* stream);
 /// Runs peer grouped experts; returns true when fused direct-to-host down+done handled scatter & h_done.
 bool peer_expert_grouped_chain(const NativeExpertLayout& L, const PeerChainMeta* d_meta, int64_t cap_groups,
@@ -219,6 +222,8 @@ bool peer_expert_grouped_chain(const NativeExpertLayout& L, const PeerChainMeta*
                                uint32_t* d_done_cnt, uint32_t* h_done, void* stream, int64_t grid_groups);
 void peer_scatter_done(const float* d_out, const PeerChainMeta* d_meta, int64_t n_embd, uint32_t* d_done_cnt,
                        uint32_t* h_done, void* stream);
+void peer_reduce_done(const float* d_out, const PeerChainMeta* d_meta, int64_t n_embd, uint32_t* d_done_cnt,
+                      uint32_t* h_done, bool bf16, void* stream);
 void peer_stamp(uint64_t* d_stamps, int idx, void* stream);
 
 }  // namespace strata::kernels

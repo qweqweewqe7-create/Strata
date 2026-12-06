@@ -107,26 +107,35 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
 /// multi-GPU: dst[rows[r] * width ..] = src[r * width ..] for r < n (float4; dst may be mapped host memory).
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
-                           const int32_t* count, void* stream);
+                           const int32_t* count, void* stream, const int32_t* peer_packed = nullptr);
 /// copy_rows_from_mapped after spinning on *flag >= value (every block's thread 0 polls the mapped flag; the
 /// wait_flag_ge launch it replaces is one dependent kernel node, ~2.4 us on a gfx1201 graph).
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
-                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream);
+                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream,
+                                 const int32_t* peer_packed = nullptr);
+/// STRATA_PEER_REDUCE=1|2: add per-token weighted peer expert sums from mapped memory (FP32 or BF16 16B wire packet)
+/// into `bo` (n_tok x n_embd) for tokens whose bit is set in `*peer_packed & 0xffff`.
+void add_peer_sum_from_mapped(float* bo, const void* peer_sum, const int32_t* peer_packed, int64_t n_tok,
+                              int64_t n_embd, bool bf16, void* stream);
 
 /// Plan v0.3 P3: the doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
 /// (k each) into the mapped host regions, fences, and increments the mapped sequence number - replacing three
 /// device-to-host memcpy nodes (copy-engine operations in the middle of the layer chain) and the ring kernel.
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
-                      int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream);
+                      int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream,
+                      const void* q8_src = nullptr, void* q8_out = nullptr, int64_t q8_bytes = 0);
 /// #649 (HIP, STRATA_DOORBELL_STORE=1): the ring stored as `value` instead of incremented over PCIe.
 void doorbell_publish_value(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k,
                             float* x_out, int32_t* ids_out, float* weights_out, uint32_t* d_seq, uint32_t value,
-                            void* stream);
+                            void* stream, const void* q8_src = nullptr, void* q8_out = nullptr, int64_t q8_bytes = 0);
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
-                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);
+                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream,
+                          const float* weights = nullptr, float* weights_out = nullptr,
+                          const void* q8_src = nullptr, void* q8_out = nullptr, int64_t q8_bytes = 0);
 void doorbell_publish_res_value(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n,
                                 int64_t k, float* x_out, int32_t* ids_out, uint32_t* d_seq, uint32_t value,
-                                void* stream);
+                                void* stream, const float* weights = nullptr, float* weights_out = nullptr,
+                                const void* q8_src = nullptr, void* q8_out = nullptr, int64_t q8_bytes = 0);
 /// SYCL: publishes launched or recorded while `on` store the payload with plain stores instead of uncached ones, for
 /// a caller that reads the payload only after the publishing kernel has ended (the stepped verify window).
 void doorbell_plain_payload(bool on);

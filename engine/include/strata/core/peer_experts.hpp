@@ -64,13 +64,16 @@ public:
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
     /// out[entry] with a scatter kernel (no D2H copy + host memcpy in finish); STRATA_PEER_DIRECT=0: the old way.
     bool launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
-                std::string& err, float* out = nullptr);
+                std::string& err, float* out = nullptr, const uint8_t* q8 = nullptr, const float* w = nullptr,
+                int reduce_mode = 0);
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
     /// P1 (STRATA_PEER_CHAIN=1|2): pre-enqueues (or replays a captured graph of) all n_layers on the peer GPU once
     /// per verify window so per-layer launch() / finish() only touch mapped host memory (zero HIP calls per layer).
     static int chain_mode_env();
+    static bool q8_share_env();
+    static int reduce_mode_env();
     bool chain_enabled() const { return valid() && chain_ready_; }
     bool begin_window(std::string& err);
     void end_window();
@@ -160,6 +163,8 @@ private:
     uint64_t last_x_dev_ = 0;
     float* last_out_host_ = nullptr;
     uint64_t last_out_dev_ = 0;
+    const uint8_t* last_q8_host_ = nullptr;
+    uint64_t last_q8_dev_ = 0;
     // Opt-in STRATA_PEER_PROFILE=1 per-stage GPU timestamps (zero overhead when off)
     bool prof_on_ = false;
     uint64_t* d_prof_ = nullptr;

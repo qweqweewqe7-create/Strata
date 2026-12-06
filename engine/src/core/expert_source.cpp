@@ -5818,13 +5818,26 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (!P.device_hits_only) {
             P.start2[fetches] = entries;
             const bool peer_p2p_hit = d.peer != nullptr && d.peer->p2p() && P.hit_out_dev != nullptr && d.peer->direct_mode();
+            const bool peer_red = !peer_p2p_hit && d.peer != nullptr && P.peer_reduce_mode > 0 &&
+                                  P.peer_sum_host != nullptr && P.w_host != nullptr && d.peer->chain_enabled();
+            int peer_ent = 0;
+            uint32_t peer_tmask = 0u;
             if (peer_p2p_hit) {
                 for (int64_t i = 0; i < n; ++i)
                     if (kind[i] == 2) P.dst[entries++] = (int32_t) i;
+            } else if (peer_red) {
+                for (int64_t i = 0; i < n; ++i)
+                    if (kind[i] == 2) {
+                        P.dst[entries + peer_ent] = (int32_t) i;
+                        ++peer_ent;
+                        const int32_t tk = (int32_t) (i / k);
+                        if (tk >= 0 && tk < 16) peer_tmask |= (1u << (uint32_t) tk);
+                    }
             }
             P.counts[0] = groups;
             P.counts[1] = entries;
             P.counts[2] = fetches;
+            P.counts[3] = (peer_ent << 16) | (int32_t) (peer_tmask & 0xffffu);
             std::atomic_thread_fence(std::memory_order_seq_cst);
             pt("publish", fetches);
             if (P.publish) P.publish(P.ctx);
@@ -5841,10 +5854,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
-        float* peer_out = (d.plan != nullptr && d.peer->p2p() && d.plan->hit_out_dev != nullptr && d.peer->direct_mode())
-                              ? d.plan->hit_out_dev
-                              : out;
-        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, peer_out)) {
+        const bool plan_ok = d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap;
+        const bool peer_p2p_hit = plan_ok && d.peer->p2p() && d.plan->hit_out_dev != nullptr && d.peer->direct_mode();
+        const bool peer_red = plan_ok && !peer_p2p_hit && !d.plan->device_hits_only &&
+                              d.plan->peer_reduce_mode > 0 && d.plan->peer_sum_host != nullptr &&
+                              d.plan->w_host != nullptr && d.peer->chain_enabled();
+        float* peer_out = peer_red ? d.plan->peer_sum_host
+                        : peer_p2p_hit ? d.plan->hit_out_dev
+                                       : out;
+        const uint8_t* peer_q8 = (plan_ok && d.plan->q8_host != nullptr && d.layers >= 0 && d.layers < 64 &&
+                                  ((d.plan->q8_layer_mask >> (uint64_t) d.layers) & 1ull) != 0ull)
+                                     ? d.plan->q8_host
+                                     : nullptr;
+        const float* peer_w = peer_red ? d.plan->w_host : nullptr;
+        const int peer_rm = peer_red ? d.plan->peer_reduce_mode : 0;
+        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, peer_out, peer_q8, peer_w, peer_rm)) {
             std::fprintf(stderr, "strata: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts could not be launched";
