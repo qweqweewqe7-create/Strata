@@ -1558,6 +1558,10 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         // b6_rows_mode() > 0 takes precedence over s26_tsum_on() on B6 formats so STRATA_TSUM=1 stays active on
         // HC Q8 (fused_gr.cu), BF16, and non-B6 MMVQ formats.
         if (b6_rows_mode() <= 0 || !g_multi_exact || n_in / F::DIV < 1) return false;
+        // 12/07 lab: STRATA_B6_MIN_OUT=N - only matrices of N output rows or more (the 9070 XT: the GDN / QSA projections and
+        // the head gain, the 640-row shared expert loses); the layout of a taken matrix is unchanged (bitwise the default)
+        static const int b6_min_out = [] { const char* v = std::getenv("STRATA_B6_MIN_OUT"); return v ? std::atoi(v) : 0; }();
+        if (n_out < b6_min_out) return false;
         const int rows = b6_rows_mode() == 1 ? 2 : b6_rows_mode();
         const dim3 threads(WARP, WARPS);
         if (rows == 2)

@@ -6078,6 +6078,146 @@ __global__ void __launch_bounds__(256) peer_wait_plan_kernel(const volatile uint
     }
 }
 
+// 12/07 lab: STRATA_PEER_FAST_PLAN=1 - the same plan with fewer serial round trips to host memory.  On gfx12 every
+// volatile load waits for itself (the memory legalizer puts a vmcnt(0) after it), so the plain kernel above pays one
+// PCIe round trip per header word and per array (~2 us each through the chipset link, ~13 of them per layer).  Here
+// the poll reads the doorbell only (abort / error every 64 polls), then every lane issues its loads at once with
+// system-scope relaxed atomics (no wait between them): the header words + abort + error on lanes 0..12 and the
+// arrays' first blockDim entries speculatively, so a plan of <= blockDim entries is one round trip.  Same values
+// written to d_meta.  Only without Q8 sharing (d_q8 == nullptr); that case keeps the kernel above.
+template <class T>
+__device__ __forceinline__ T peer_ld_sys(const T* p) {
+#if defined(__HIPCC__)
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *(const volatile T*) p;
+#endif
+}
+
+__global__ void __launch_bounds__(256) peer_wait_plan_fast_kernel(const volatile uint32_t* h_doorbell,
+                                                                  const volatile uint32_t* h_gen,
+                                                                  const volatile uint32_t* h_abort,
+                                                                  uint32_t* h_err,
+                                                                  const PeerChainMeta* h_meta,
+                                                                  PeerChainMeta* d_meta) {
+    __shared__ uint32_t s_hv[13];
+    __shared__ uint32_t s_want;
+    __shared__ uint32_t s_to;
+    const int tid = (int) threadIdx.x;
+    const int bdim = (int) blockDim.x;
+    if (tid == 0) {
+        const uint32_t want = *h_gen;
+#if defined(__HIPCC__) && defined(_WIN32)
+        constexpr unsigned long long kTimeoutNs = 1'200'000'000ull;   // below Windows 2.0 s WDDM TdrDelay
+#else
+        constexpr unsigned long long kTimeoutNs = 5'000'000'000ull;
+#endif
+        const unsigned long long t0 = peer_now_ns();
+        uint32_t iter = 0;
+        uint32_t to = 0u;
+        while (*h_doorbell < want) {
+            peer_spin_pause();
+            if ((++iter & 63u) == 0u) {
+                if (*h_abort != 0u || *(const volatile uint32_t*) h_err != 0u) break;
+                if (peer_now_ns() - t0 > kTimeoutNs) {
+                    *(volatile uint32_t*) h_err = 1u;
+                    to = 1u;
+                    break;
+                }
+            }
+        }
+        s_want = want;
+        s_to = to;
+        __threadfence_system();
+    }
+    __syncthreads();
+    // one round trip: header (+ abort, error) on lanes 0..12, the arrays' entry `tid` on every lane
+    const uint32_t* hp = tid < 3 ? (const uint32_t*) &h_meta->count[tid]
+                       : tid < 11 ? (const uint32_t*) &h_meta->x_ptr + (tid - 3)
+                       : tid == 11 ? (const uint32_t*) h_abort : (const uint32_t*) h_err;
+    uint32_t hv = 0u;
+    unsigned long long a_ptr = 0ull;
+    int32_t a_start = 0, a_tok = 0, a_out = 0;
+    uint32_t a_w = 0u;
+    if (tid < 13) hv = peer_ld_sys(hp);
+    if (tid < PeerChainMeta::kCap) {
+        a_ptr = peer_ld_sys(&h_meta->ptr[tid]);
+        a_start = peer_ld_sys(&h_meta->start[tid]);
+        a_tok = peer_ld_sys(&h_meta->tok[tid]);
+        a_out = peer_ld_sys(&h_meta->out_row[tid]);
+        a_w = peer_ld_sys((const uint32_t*) &h_meta->out_w[tid]);
+    }
+    if (tid < 13) s_hv[tid] = hv;
+    __syncthreads();
+    const uint32_t want = s_want;
+    const bool aborted = s_to != 0u || s_hv[11] != 0u || s_hv[12] != 0u;
+    int ng = 0, nr = 0;
+    if (aborted) {
+        if (tid == 0) {
+            d_meta->count[0] = 0;
+            d_meta->count[1] = 0;
+            d_meta->count[2] = 0;
+            d_meta->count[3] = (int32_t) want;
+            d_meta->start[0] = 0;
+            d_meta->x_ptr = 0;
+            d_meta->out_ptr = 0;
+            d_meta->q8_ptr = 0;
+            d_meta->tok_mask = 0u;
+            d_meta->reduce_mode = 0u;
+        }
+    } else {
+        ng = (int32_t) s_hv[0];
+        nr = (int32_t) s_hv[1];
+        int nt = (int32_t) s_hv[2];
+        if (ng < 0) ng = 0;
+        if (ng > PeerChainMeta::kCap) ng = PeerChainMeta::kCap;
+        if (nr < 0) nr = 0;
+        if (nr > PeerChainMeta::kCap) nr = PeerChainMeta::kCap;
+        if (nt < 0) nt = 0;
+        const uint32_t rm = s_hv[10];
+        if (tid == 0) {
+            d_meta->count[0] = ng;
+            d_meta->count[1] = nr;
+            d_meta->count[2] = nt;
+            d_meta->count[3] = (int32_t) want;
+            d_meta->x_ptr = (uint64_t) s_hv[3] | ((uint64_t) s_hv[4] << 32);
+            d_meta->out_ptr = (uint64_t) s_hv[5] | ((uint64_t) s_hv[6] << 32);
+            d_meta->q8_ptr = (uint64_t) s_hv[7] | ((uint64_t) s_hv[8] << 32);
+            d_meta->tok_mask = s_hv[9];
+            d_meta->reduce_mode = rm;
+            if (ng == 0) d_meta->start[0] = 0;
+        }
+        if (ng > 0) {
+            const bool copy_w = rm != 0u;
+            if (tid < ng) d_meta->ptr[tid] = a_ptr;
+            if (tid <= ng && tid < PeerChainMeta::kCap) d_meta->start[tid] = a_start;
+            if (tid < nr) {
+                d_meta->dst[tid] = tid;
+                d_meta->tok[tid] = a_tok;
+                d_meta->out_row[tid] = a_out;
+                if (copy_w) d_meta->out_w[tid] = __uint_as_float(a_w);
+            }
+            // the rest (plans larger than blockDim): a second round trip, loads first
+            const int hi = ng > nr - 1 ? ng : nr - 1;
+            for (int i = tid + bdim; i <= hi; i += bdim) {
+                const unsigned long long p = i < ng ? peer_ld_sys(&h_meta->ptr[i]) : 0ull;
+                const int32_t st = i <= ng ? peer_ld_sys(&h_meta->start[i]) : 0;
+                const int32_t tk = i < nr ? peer_ld_sys(&h_meta->tok[i]) : 0;
+                const int32_t orw = i < nr ? peer_ld_sys(&h_meta->out_row[i]) : 0;
+                const uint32_t w = (i < nr && copy_w) ? peer_ld_sys((const uint32_t*) &h_meta->out_w[i]) : 0u;
+                if (i < ng) d_meta->ptr[i] = p;
+                if (i <= ng) d_meta->start[i] = st;
+                if (i < nr) {
+                    d_meta->dst[i] = i;
+                    d_meta->tok[i] = tk;
+                    d_meta->out_row[i] = orw;
+                    if (copy_w) d_meta->out_w[i] = __uint_as_float(w);
+                }
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) peer_quant_q8_1_kernel(const PeerChainMeta* __restrict__ d_meta,
                                                               long long n_embd, block_q8_1* __restrict__ y) {
     if (d_meta->count[0] <= 0 || d_meta->q8_ptr != 0ull) return;
@@ -6256,8 +6396,12 @@ void peer_wait_plan(const uint32_t* h_doorbell, const uint32_t* h_gen, const uin
                     const PeerChainMeta* h_meta, PeerChainMeta* d_meta, void* stream,
                     void* d_q8, int64_t n_embd) {
     const unsigned threads = (d_q8 != nullptr && n_embd > 0) ? 256u : 32u;
-    peer_wait_plan_kernel<<<1, threads, 0, (cudaStream_t) stream>>>(h_doorbell, h_gen, h_abort, h_err, h_meta, d_meta,
-                                                                    d_q8, (long long) n_embd);
+    static const bool fast = [] { const char* e = std::getenv("STRATA_PEER_FAST_PLAN"); return e != nullptr && e[0] == '1'; }();
+    if (fast && threads == 32u)
+        peer_wait_plan_fast_kernel<<<1, threads, 0, (cudaStream_t) stream>>>(h_doorbell, h_gen, h_abort, h_err, h_meta, d_meta);
+    else
+        peer_wait_plan_kernel<<<1, threads, 0, (cudaStream_t) stream>>>(h_doorbell, h_gen, h_abort, h_err, h_meta, d_meta,
+                                                                        d_q8, (long long) n_embd);
     check("peer_wait_plan");
 }
 
