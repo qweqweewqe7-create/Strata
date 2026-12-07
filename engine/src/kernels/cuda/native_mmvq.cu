@@ -1603,6 +1603,166 @@ __global__ void wrow_mmvq_kernel(const typename F::Block* __restrict__ w, const 
         }
 }
 
+// 12/07 lab: STRATA_B6_MODE_Q6K=30 - the Q6_K multi-column GEMV regrouped around the 16-element scale groups (NOT bitwise
+// the default kernel; error ~1e-7 relative, b6_mmvq_bench prints it).  8 lanes a row, 4 rows a wave, 32 rows a block.  A
+// lane takes "units" of 64 weights: one 16-position chunk c of one 128-half h of a block, all four 32-groups g (the ql /
+// qh bytes those groups share: 16 + 16 + 16 bytes, no byte read twice), unpacked once to int8 and reused by every column.
+// Per column and group: four dp4a summed as one int (the 16 elements share one scale), one conversion, one fma with the
+// Q8_1 block's d; per unit one fma with the block's d.  The default pays a conversion + scale per 4 elements.
+__device__ __forceinline__ void q6g_load16(const uint8_t* p, int (&v)[4]) {
+#if defined(__HIPCC__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    __builtin_memcpy(v, reinterpret_cast<const uint16_t*>(p), 16);
+#else
+#pragma unroll
+    for (int k = 0; k < 4; ++k) v[k] = load_int_b2(p, k);
+#endif
+}
+__device__ __forceinline__ int q6g_sub32(int x) { return int((unsigned(x) + 0x60606060u) ^ 0x80808080u); }   // bytes 0..63 -> -32..31
+template<int NCOLS>
+__launch_bounds__(256)
+__global__ void q6g_mmvq_kernel(const Q6KBlock* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y,
+                                int n_in, int n_out) {
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int sub = lane & 7;
+    const int row = (int(blockIdx.x) * 8 + int(threadIdx.x) / WARP) * 4 + (lane >> 3);
+    const bool live = row < n_out;
+    const int bpr = n_in / 256;
+    const int xs = n_in / Q8K;
+    const int units = bpr * 4;
+    const Q6KBlock* wr = w + std::size_t(live ? row : 0) * bpr;
+    float acc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+    for (int u = sub; u < units; u += 8) {
+        const int blk = u >> 2, h = (u >> 1) & 1, c = u & 1;
+        const Q6KBlock* b = wr + blk;
+        int qa[4], qb[4], qh[4];
+        q6g_load16(b->ql + h * 64 + 16 * c, qa);
+        q6g_load16(b->ql + h * 64 + 32 + 16 * c, qb);
+        q6g_load16(b->qh + h * 32 + 16 * c, qh);
+        const int8_t* scp = b->scales + h * 8 + c;
+        const int sc[4] = {scp[0], scp[2], scp[4], scp[6]};
+        const float d = __half2float(b->d);
+        int v[4][4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            v[0][k] = q6g_sub32((qa[k] & 0x0f0f0f0f) | ((qh[k] << 4) & 0x30303030));
+            v[1][k] = q6g_sub32((qb[k] & 0x0f0f0f0f) | ((qh[k] << 2) & 0x30303030));
+            v[2][k] = q6g_sub32(((qa[k] >> 4) & 0x0f0f0f0f) | (qh[k] & 0x30303030));
+            v[3][k] = q6g_sub32(((qb[k] >> 4) & 0x0f0f0f0f) | ((qh[k] >> 2) & 0x30303030));
+        }
+        const int xb = blk * 8 + h * 4;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xj = x + std::size_t(j) * xs + xb;
+            float s = 0.0f;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int* xq = reinterpret_cast<const int*>(xj[g].qs) + 4 * c;
+                int is = 0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) is = STRATA_DP4A(v[g][k], xq[k], is);
+                s = fmaf(__low2float(xj[g].ds), float(is * sc[g]), s);
+            }
+            acc[j] = fmaf(d, s, acc[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float t = acc[j];
+        t += __shfl_xor_sync(0xffffffff, t, 4, WARP);
+        t += __shfl_xor_sync(0xffffffff, t, 2, WARP);
+        t += __shfl_xor_sync(0xffffffff, t, 1, WARP);
+        if (live && sub == (j & 7)) y[std::size_t(j) * n_out + row] = t;
+    }
+}
+
+// 12/07 lab: STRATA_B6_MODE_Q4K / _Q5K = 30 - the Q4_K / Q5_K multi-column GEMV with one integer sum per 32-element
+// sub-block (8 dp4a), one conversion and the min term per sub-block from the quantized activations' sum (NOT bitwise the
+// default).  Layout as q6g_mmvq_kernel: 8 lanes a row, 4 rows a wave; a unit = one 64-element chunk j of a block (32 qs
+// bytes, both nibbles = sub-blocks 2j and 2j + 1), unpacked once and reused by every column.
+template<int KIND, int NCOLS>
+__launch_bounds__(256)
+__global__ void kqg_mmvq_kernel(const void* __restrict__ wv, const Q81Block* __restrict__ x, float* __restrict__ y,
+                                int n_in, int n_out) {
+    using Blk = typename std::conditional<KIND == 5, Q5KBlock, Q4KBlock>::type;
+    const Blk* w = static_cast<const Blk*>(wv);
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int sub = lane & 7;
+    const int row = (int(blockIdx.x) * 8 + int(threadIdx.x) / WARP) * 4 + (lane >> 3);
+    const bool live = row < n_out;
+    const int bpr = n_in / 256;
+    const int xs = n_in / Q8K;
+    const int units = bpr * 4;
+    const Blk* wr = w + std::size_t(live ? row : 0) * bpr;
+    float acc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+    for (int u = sub; u < units; u += 8) {
+        const int blk = u >> 2, jj = u & 3;
+        const Blk* b = wr + blk;
+        int q[8];
+        q6g_load16(b->qs + 32 * jj, *reinterpret_cast<int(*)[4]>(q));
+        q6g_load16(b->qs + 32 * jj + 16, *reinterpret_cast<int(*)[4]>(q + 4));
+        int lo[8], hi[8];
+        if constexpr (KIND == 5) {
+            int h[8];
+            q6g_load16(b->qh, *reinterpret_cast<int(*)[4]>(h));
+            q6g_load16(b->qh + 16, *reinterpret_cast<int(*)[4]>(h + 4));
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                lo[k] = (q[k] & 0x0f0f0f0f) | (((h[k] >> (2 * jj)) & 0x01010101) << 4);
+                hi[k] = ((q[k] >> 4) & 0x0f0f0f0f) | (((h[k] >> (2 * jj + 1)) & 0x01010101) << 4);
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                lo[k] = q[k] & 0x0f0f0f0f;
+                hi[k] = (q[k] >> 4) & 0x0f0f0f0f;
+            }
+        }
+        int sc[2], mn[2];
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int is = 2 * jj + t;
+            const uint8_t* S = b->scales;
+            if (is < 4) {
+                sc[t] = S[is] & 63; mn[t] = S[is + 4] & 63;
+            } else {
+                sc[t] = (S[is + 4] & 0xF) | ((S[is - 4] >> 6) << 4);
+                mn[t] = (S[is + 4] >> 4) | ((S[is] >> 6) << 4);
+            }
+        }
+        const float2 dm = __half22float2(b->dm);
+        const int xb = blk * 8 + 2 * jj;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xj = x + std::size_t(j) * xs + xb;
+            float sd = 0.0f, sm = 0.0f;
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const int* xq = reinterpret_cast<const int*>(xj[t].qs);
+                const int* v = t == 0 ? lo : hi;
+                int is = 0, ss = 0;   // ss: the quantized activations' sum, as the default's min term (not ds.y)
+#pragma unroll
+                for (int k = 0; k < 8; ++k) { is = STRATA_DP4A(v[k], xq[k], is); ss = STRATA_DP4A(0x01010101, xq[k], ss); }
+                const float d8 = __low2float(xj[t].ds);
+                sd = fmaf(d8, float(is * sc[t]), sd);
+                sm = fmaf(d8, float(ss * mn[t]), sm);
+            }
+            acc[j] = fmaf(dm.x, sd, fmaf(-dm.y, sm, acc[j]));
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float t = acc[j];
+        t += __shfl_xor_sync(0xffffffff, t, 4, WARP);
+        t += __shfl_xor_sync(0xffffffff, t, 2, WARP);
+        t += __shfl_xor_sync(0xffffffff, t, 1, WARP);
+        if (live && sub == (j & 7)) y[std::size_t(j) * n_out + row] = t;
+    }
+}
+
 // 12/07: STRATA_B6_MODE_Q4K / _Q5K / _Q6K / _IQ4XS = a per-format override of STRATA_B6_MMVQ_ROWS (which must still be > 0
 // to turn B6 on): 0 = that format keeps the default kernel, else any STRATA_B6_MMVQ_ROWS mode.  On the 9070 XT the best
 // layout differs by format (b6_mmvq_bench): Q6_K 4 rows a block, Q4_K / Q5_K one wave per 2 rows (16), IQ4_XS the default.
@@ -1637,6 +1797,19 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         if (n_out < b6_min_out) return false;
         const int mode = b6_fmt_mode<F>();
         if (mode <= 0) return false;
+        if constexpr (std::is_same<F, Q4KTraits>::value || std::is_same<F, Q5KTraits>::value) {
+            if (mode == 30 && n_in % 256 == 0) {   // 12/07 lab: kqg_mmvq_kernel (integer sums per sub-block, not bitwise)
+                kqg_mmvq_kernel<std::is_same<F, Q5KTraits>::value ? 5 : 4, NCOLS><<<unsigned((n_out + 31) / 32), 256, 0, s>>>(
+                    w, x, y, n_in, n_out);
+                return true;
+            }
+        }
+        if constexpr (std::is_same<F, Q6KTraits>::value) {
+            if (mode == 30 && n_in % 256 == 0) {   // 12/07 lab: q6g_mmvq_kernel (integer sums per scale group, not bitwise)
+                q6g_mmvq_kernel<NCOLS><<<unsigned((n_out + 31) / 32), 256, 0, s>>>(w, x, y, n_in, n_out);
+                return true;
+            }
+        }
         if (mode >= 16 && mode <= 18) {   // 12/07 lab: one wave per 2 / 4 / 1 rows (wrow_mmvq_kernel)
             if (mode == 17)
                 wrow_mmvq_kernel<F, NCOLS, 4><<<unsigned((n_out + 31) / 32), 256, 0, s>>>(w, x, y, n_in, n_out);

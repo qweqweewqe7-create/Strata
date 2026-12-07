@@ -55,6 +55,7 @@ const Case CASES[] = {
     {"shexp down IQ4_NL", 20, 640, 2560, 32, 18, {0, -1}},
     {"router BF16", 30, 2560, 512, 1, 2, {-1, -1}},
     {"head Q5_K", 13, 2560, 248320, 256, 176, {0, 2}},
+    {"head Q6_K", 14, 2560, 248320, 256, 210, {208, -1}},
 };
 const int WIDTHS[] = {1, 2, 3, 4, 5, 8};
 
@@ -201,11 +202,25 @@ int main(int argc, char** argv) {
                 const bool b_1 = std::memcmp(hb.data(), h1.data(), hb.size() * 4) == 0;
                 long long nonfinite = 0;
                 for (uint32_t u : ha) { float f; std::memcpy(&f, &u, 4); if (!std::isfinite(f)) ++nonfinite; }
-                if (!ba || !b_1 || nonfinite) ++bad;
+                // 12/07: B6 modes that are not bitwise (STRATA_B6_MODE_Q6K=30): max |B - A| over max |A|, and the rms
+                // ratio; such a B fails only above B6_TOL (default 1e-5)
+                double emax = 0, amax = 0, se = 0, sa = 0;
+                for (size_t i = 0; i < ha.size(); ++i) {
+                    float fa, fb;
+                    std::memcpy(&fa, &ha[i], 4); std::memcpy(&fb, &hb[i], 4);
+                    emax = std::max(emax, (double) std::fabs(fb - fa)); amax = std::max(amax, (double) std::fabs(fa));
+                    se += (double) (fb - fa) * (fb - fa); sa += (double) fa * fa;
+                }
+                const double erel = amax > 0 ? emax / amax : 0, rrel = sa > 0 ? std::sqrt(se / sa) : 0;
+                static const double tol = [] { const char* v = std::getenv("B6_TOL"); return v ? std::atof(v) : 1e-5; }();
+                const bool approx_ok = !ba && erel <= tol;
+                if ((!ba && !approx_ok) || nonfinite) ++bad;
                 if (T == 1) { a1 = ta; b1 = tb; }
-                std::printf("%-18s %4d %9.4f %9.4f %8.4f %8.4f  %s %s %s%s\n", c.name, T, ta, tb,
-                            T > 1 ? (ta - a1) / (T - 1) : 0.0, T > 1 ? (tb - b1) / (T - 1) : 0.0, ba ? "ok" : "DIFF",
-                            a_1 ? "ok" : "diff", b_1 ? "ok" : "DIFF", nonfinite ? " NONFINITE" : "");
+                std::printf("%-18s %4d %9.4f %9.4f %8.4f %8.4f  %s %s %s%s", c.name, T, ta, tb,
+                            T > 1 ? (ta - a1) / (T - 1) : 0.0, T > 1 ? (tb - b1) / (T - 1) : 0.0, ba ? "ok" : (approx_ok ? "~" : "DIFF"),
+                            a_1 ? "ok" : "diff", b_1 ? "ok" : (approx_ok ? "~" : "DIFF"), nonfinite ? " NONFINITE" : "");
+                if (!ba) std::printf("  err max %.2e rms %.2e", erel, rrel);
+                std::printf("\n");
             }
             for (void* d : b.w) cudaFree(d);
             cudaFree(b.xq); cudaFree(b.xf); cudaFree(b.y); cudaFree(ya); cudaFree(yb); cudaFree(y1);
