@@ -23,6 +23,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include <type_traits>
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -1548,6 +1549,78 @@ __global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, con
     }
 }
 
+// 12/07 lab: STRATA_B6_MMVQ_ROWS=16 / 17 / 18 - the exact multi-column layout computed by ONE wave per R rows (2 / 4 / 1).
+// The default exact kernel (native_mmvq_multi_kernel<F, NCOLS, 4, ROWS>) gives a row 128 threads: thread v walks the blocks
+// kbx = v / F::T, + F::BPI, ... with kqs = F::kqs(v), the four warps' partials meet in shared memory as
+// ((p[lane] + p[32 + lane]) + p[64 + lane]) + p[96 + lane] and one warp butterfly ends it.  Here lane L of a wave plays
+// the four threads L, 32 + L, 64 + L and 96 + L itself: the same F::load / F::apply calls on the same blocks in the same
+// order per thread, the same ((a + b) + c) + d, the same xor butterfly (warp_sum, bitwise tsum's: b6_mmvq_bench) - so every
+// output is the default's bits.  No shared memory, no barrier, no idle second pass of 2 blocks out of 10, and a wave keeps
+// its R rows' weights in registers across the NCOLS columns.
+template<typename F, int NCOLS, int R>
+__launch_bounds__(256)
+__global__ void wrow_mmvq_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                 float* __restrict__ y, int n_in, int n_out) {
+    static_assert(F::BPI * F::T == WARPS * WARP, "the default exact layout's 128 threads");
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int row0 = (int(blockIdx.x) * (int(blockDim.x) / WARP) + (int(threadIdx.x) / WARP)) * R;
+    if (row0 >= n_out) return;
+    const int bpr = n_in / F::DIV;
+    const int xs = n_in / Q8K;
+    float acc[NCOLS][R][WARPS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int q = 0; q < WARPS; ++q) acc[j][r][q] = 0.0f;
+#pragma unroll
+    for (int q = 0; q < WARPS; ++q) {
+        const int v = lane + WARP * q;
+        const int kqs = F::kqs(v);
+        for (int kbx = v / F::T; kbx < bpr; kbx += F::BPI) {
+            const int kby = kbx * F::KBY;
+            typename F::W wv[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                if (row0 + r < n_out) wv[r] = F::load(w + std::size_t(row0 + r) * bpr + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    if (row0 + r < n_out) acc[j][r][q] += F::apply(wv[r], x + std::size_t(j) * xs + kby, kqs);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float t = acc[j][r][0];
+#pragma unroll
+            for (int q = 1; q < WARPS; ++q) t += acc[j][r][q];
+            t = warp_sum(t);
+            if (lane == ((j * R + r) & (WARP - 1)) && row0 + r < n_out) y[std::size_t(j) * n_out + row0 + r] = t;
+        }
+}
+
+// 12/07: STRATA_B6_MODE_Q4K / _Q5K / _Q6K / _IQ4XS = a per-format override of STRATA_B6_MMVQ_ROWS (which must still be > 0
+// to turn B6 on): 0 = that format keeps the default kernel, else any STRATA_B6_MMVQ_ROWS mode.  On the 9070 XT the best
+// layout differs by format (b6_mmvq_bench): Q6_K 4 rows a block, Q4_K / Q5_K one wave per 2 rows (16), IQ4_XS the default.
+static int b6_env_mode(const char* name) {
+    const char* v = std::getenv(name);
+    return v && v[0] ? std::atoi(v) : -1;
+}
+template<typename F> int b6_fmt_mode() {
+    static const int m = [] {
+        if constexpr (std::is_same<F, Q4KTraits>::value) return b6_env_mode("STRATA_B6_MODE_Q4K");
+        else if constexpr (std::is_same<F, Q5KTraits>::value) return b6_env_mode("STRATA_B6_MODE_Q5K");
+        else if constexpr (std::is_same<F, Q6KTraits>::value) return b6_env_mode("STRATA_B6_MODE_Q6K");
+        else if constexpr (std::is_same<F, IQ4XSTraits>::value) return b6_env_mode("STRATA_B6_MODE_IQ4XS");
+        else return -1;
+    }();
+    return m < 0 ? b6_rows_mode() : m;
+}
+
 // the B6 launch for a format that has a B6X: true when it ran.  g_b6_rows: 1 = 2 rows per block (the fastest on both
 // cards in b6_mmvq_bench), else 2 / 4 / 8 rows.
 template<typename F, int NCOLS>
@@ -1562,7 +1635,18 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         // the head gain, the 640-row shared expert loses); the layout of a taken matrix is unchanged (bitwise the default)
         static const int b6_min_out = [] { const char* v = std::getenv("STRATA_B6_MIN_OUT"); return v ? std::atoi(v) : 0; }();
         if (n_out < b6_min_out) return false;
-        const int rows = b6_rows_mode() == 1 ? 2 : b6_rows_mode();
+        const int mode = b6_fmt_mode<F>();
+        if (mode <= 0) return false;
+        if (mode >= 16 && mode <= 18) {   // 12/07 lab: one wave per 2 / 4 / 1 rows (wrow_mmvq_kernel)
+            if (mode == 17)
+                wrow_mmvq_kernel<F, NCOLS, 4><<<unsigned((n_out + 31) / 32), 256, 0, s>>>(w, x, y, n_in, n_out);
+            else if (mode == 18)
+                wrow_mmvq_kernel<F, NCOLS, 1><<<unsigned((n_out + 7) / 8), 256, 0, s>>>(w, x, y, n_in, n_out);
+            else
+                wrow_mmvq_kernel<F, NCOLS, 2><<<unsigned((n_out + 15) / 16), 256, 0, s>>>(w, x, y, n_in, n_out);
+            return true;
+        }
+        const int rows = mode == 1 ? 2 : mode;
         const dim3 threads(WARP, WARPS);
         if (rows == 2)
             b6_mmvq_rows_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
